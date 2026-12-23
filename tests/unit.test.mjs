@@ -1,0 +1,321 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { config } from '../src/config.mjs';
+import { aSession, shParts, tickSchedule } from '../src/lib/time.mjs';
+import { parseSinaHf, parseSinaGb, parseTencent } from '../src/lib/providers.mjs';
+import { buildPlaybook, classifyNews, diffSignals, marketState, scoreCnSentiment, scoreThemes, summarizeOpening } from '../src/lib/engine.mjs';
+import { mergeCnIndices, buildThemeBoards, buildDataNotes } from '../src/lib/orchestrator.mjs';
+import { THS_MAIN_INDICES, THS_THEME_INDICES } from '../src/ths-map.mjs';
+import { renderTick } from '../src/lib/reports.mjs';
+
+test('新浪外盘期货：昨结与涨跌幅', () => {
+  const f = new Array(14).fill('');
+  f[0] = '103.0'; f[2] = '102.9'; f[3] = '103.1'; f[4] = '104'; f[5] = '99';
+  f[6] = '00:41:14'; f[7] = '100'; f[8] = '100.5'; f[12] = '2026-12-17'; f[13] = '纳斯达克100期货';
+  const out = parseSinaHf(`var hq_str_hf_NQ="${f.join(',')}";`);
+  assert.equal(out.NQ.name, '纳斯达克100期货');
+  assert.equal(out.NQ.price, 103);
+  assert.equal(out.NQ.prevClose, 100);
+  assert.equal(out.NQ.pct, 3);
+  assert.equal(out.NQ.dateText, '2026-12-17');
+});
+
+test('新浪美股：盘前/盘后字段必须晚于常规收盘 5 分钟才生效', () => {
+  const f = new Array(27).fill('');
+  f[0] = '英伟达'; f[1] = '100'; f[2] = '2.00'; f[3] = 'Dec 17 04:00 PM EST';
+  f[4] = '2'; f[5] = '98'; f[6] = '101'; f[7] = '97';
+  f[21] = '104'; f[22] = '4.00'; f[23] = '4.00';
+  f[24] = 'Dec 17 06:00 PM EST'; f[25] = 'Dec 17 04:00 PM EST'; f[26] = '98';
+  const out = parseSinaGb(`var hq_str_gb_nvda="${f.join(',')}";`);
+  assert.equal(out.NVDA.price, 100);
+  assert.equal(out.NVDA.ext.price, 104);
+  assert.equal(out.NVDA.ext.pctVsClose, 4);
+  assert.equal(out.NVDA.extPct, 4);
+  f[24] = 'Dec 17 04:02 PM EST';
+  const stale = parseSinaGb(`var hq_str_gb_nvda="${f.join(',')}";`);
+  assert.equal(stale.NVDA.ext, null);
+});
+
+test('腾讯日股行情：代码、市场与字段映射', () => {
+  const f = new Array(40).fill('');
+  f[1] = '安川电机'; f[2] = '6506'; f[3] = '3000'; f[4] = '2900';
+  f[30] = '2026-12-17 15:00:00'; f[31] = '100'; f[32] = '3.45';
+  f[33] = '3050'; f[34] = '2880'; f[35] = 'JPY';
+  const out = parseTencent(`v_jp6506="${f.join('~')}";`);
+  assert.equal(out.jp6506.market, 'JP');
+  assert.equal(out.jp6506.name, '安川电机');
+  assert.equal(out.jp6506.pct, 3.45);
+  assert.equal(out.jp6506.currency, 'JPY');
+});
+
+test('A股交易时段、周末与节假日', () => {
+  const holidaysNone = { known: true, dates: [] };
+  assert.equal(aSession(new Date('2026-12-18T02:00:00Z'), config, holidaysNone).isTrading, true); // 周五10:00
+  assert.equal(aSession(new Date('2026-12-18T04:00:00Z'), config, holidaysNone).isTrading, false); // 午休
+  assert.equal(aSession(new Date('2026-12-19T02:00:00Z'), config, holidaysNone).tradingDay, false); // 周六
+  const holiday = aSession(new Date('2026-12-18T02:00:00Z'), config, { known: true, dates: ['2026-12-18'], nameByDate: { '2026-12-18': '测试休市日' } });
+  assert.equal(holiday.tradingDay, false);
+  assert.equal(holiday.holiday, '测试休市日');
+});
+
+test('美股冬令时状态按北京时间判断', () => {
+  assert.equal(marketState('US', new Date('2026-12-18T09:00:00Z')), '盘前'); // 北京17:00
+  assert.equal(marketState('US', new Date('2026-12-18T15:00:00Z')), '常规交易'); // 23:00
+  assert.equal(marketState('US', new Date('2026-12-18T21:00:00Z')), '盘后'); // 北京时间周六05:00 = 美东周五16:00盘后
+  assert.equal(marketState('US', new Date('2026-12-18T18:00:00Z')), '常规交易'); // 北京周六02:00 = 美东周五13:00
+  assert.equal(marketState('US', new Date('2026-12-19T15:00:00Z')), '周末休市');
+});
+
+test('时间拆分包含北京时间的当日分钟数，非美股市场状态不再恒为休市', () => {
+  const p = shParts(new Date('2026-12-18T02:00:05Z')); // 周五 10:00:05
+  assert.equal(p.minutes, 600);
+  assert.equal(p.seconds, 36005);
+  const at10 = new Date('2026-12-18T02:00:00Z');
+  for (const region of ['JP', 'KR', 'TW', 'HK']) assert.equal(marketState(region, at10), '交易中', region);
+  assert.equal(marketState('EU', new Date('2026-12-18T08:00:00Z')), '交易中'); // 北京 16:00
+  assert.equal(marketState('EU', at10), '休市'); // 北京 10:00
+});
+
+test('盘中调度：5分钟档位可计算、交易时段立即补跑一次、午休不触发', () => {
+  const holidays = { known: true, dates: [] };
+  const t0 = Date.parse('2026-12-18T10:00:00.500+08:00');
+  const s0 = aSession(new Date(t0), config, holidays);
+  assert.equal(s0.isTrading, true);
+  const first = tickSchedule(t0, config, s0, null);
+  assert.equal(first.slotKey, '2026-12-18 600');
+  assert.equal(first.due, true);
+  assert.equal(first.nextTickAt - t0, 1200);
+  const after = tickSchedule(Date.parse('2026-12-18T10:00:02+08:00'), config, s0, first.slotKey);
+  assert.equal(after.due, false);
+  assert.equal(after.nextTickAt, Date.parse('2026-12-18T10:05:01.500+08:00'));
+  const noon = Date.parse('2026-12-18T12:00:00+08:00');
+  const sNoon = aSession(new Date(noon), config, holidays);
+  assert.equal(sNoon.isTrading, false);
+  const lunch = tickSchedule(noon, config, sNoon, first.slotKey);
+  assert.equal(lunch.due, false);
+  assert.equal(lunch.nextTickAt, Infinity);
+  const close = Date.parse('2026-12-18T13:00:00+08:00');
+  const sClose = aSession(new Date(close), config, holidays);
+  assert.equal(sClose.isTrading, true);
+  assert.equal(tickSchedule(close, config, sClose, first.slotKey).due, true);
+});
+
+const minimalCfg = {
+  thresholds: { signFlipPct: 0.1, aBoardChase: 4, aBoardStrong: 1.5, aBoardWeak: -1.5, usPremove: 1 },
+  themes: [{ id: 'storage', name: '存储芯片', trigger: ['NQ=F'], direction: 'positive', boards: ['BK1'], logic: '测试逻辑', counter: '测试反方' }],
+  _boardName: (code) => ({ BK1: '存储芯片' }[code] || code),
+  calendarNotes: [],
+};
+const mv = { indices: [{ id: 'NQ=F', name: '纳指期货', pct: 3, region: 'US' }], stocks: [], commodities: [] };
+
+test('主题引擎：早报无实时板块时保留中文候选，但不冒充已验证机会', () => {
+  const r = scoreThemes(mv, minimalCfg, { aBoards: null });
+  const t = r.themes[0];
+  assert.equal(t.direction, 'bullish');
+  assert.equal(t.aState, 'unknown');
+  assert.equal(t.aPct, null);
+  assert.equal(t.boards[0].name, '存储芯片');
+  assert.equal(t.boards[0].pct, null);
+  assert.equal(t.grade, 'B');
+  assert.equal(r.opportunities[0].id, 'storage');
+});
+
+const liveBoard = (over = {}) => ({ name: '存储芯片', price: 102, open: 100.5, high: 102.5, low: 100.2, prevClose: 100, pct: 2, mainNet: 1e8, ...over });
+
+test('主题引擎：A股实时验证可以升级为A级，过热则降为C级不进入机会', () => {
+  const live = scoreThemes(mv, minimalCfg, { aBoards: new Map([['BK1', liveBoard()]]) });
+  assert.equal(live.themes[0].action, '强·承接确认');
+  assert.equal(live.themes[0].reaction, 'confirm');
+  assert.equal(live.themes[0].reactionTag, '承接走强');
+  assert.equal(live.themes[0].gapPct, 0.5);
+  assert.equal(live.themes[0].fromOpenPct, 1.49);
+  assert.equal(live.themes[0].grade, 'A');
+  assert.equal(live.opportunities.length, 1);
+  const chase = scoreThemes(mv, minimalCfg, { aBoards: new Map([['BK1', liveBoard({ price: 104.5, pct: 4.5 })]]) });
+  assert.equal(chase.themes[0].action, '不追高·等回踩');
+  assert.equal(chase.themes[0].grade, 'C');
+  assert.equal(chase.opportunities.length, 0);
+});
+
+test('V2 开盘验证：昨日强+高开低走识别为高开兑现；冲高无承接不给机会', () => {
+  assert.deepEqual(summarizeOpening([liveBoard({ price: 100, open: 101.5, pct: 0.1 })]), { gapPct: 1.5, fromOpenPct: -1.48, count: 1 });
+  const fade = scoreThemes(mv, minimalCfg, { aBoards: new Map([['BK1', liveBoard({ price: 100, open: 101.5, pct: 0.1 })]]) });
+  assert.equal(fade.themes[0].grade, 'C');
+  assert.equal(fade.themes[0].action, '高开兑现·回避');
+  assert.equal(fade.themes[0].reactionTag, '高开兑现');
+  assert.equal(fade.opportunities.length, 0);
+  const insufficient = scoreThemes(mv, minimalCfg, { aBoards: new Map([['BK1', { name: '存储芯片', pct: 2, mainNet: 1e8 }]]) });
+  assert.equal(insufficient.themes[0].action, '开盘验证数据不全·仅观察');
+  assert.equal(insufficient.themes[0].grade, 'C');
+  const watch = scoreThemes(mv, minimalCfg, { aBoards: new Map([['BK1', liveBoard({ price: 102.3, open: 102, pct: 2.3 })]]) });
+  assert.equal(watch.themes[0].grade, 'B');
+  assert.match(watch.themes[0].action, /仅观察/);
+  const pb = buildPlaybook({ at: 1, session: { isTrading: true } }, mv, watch, null, minimalCfg);
+  assert.equal(pb.do.length, 0);
+  assert.equal(pb.watch.length, 1);
+  assert.match(pb.stance, /等待信号/);
+});
+
+test('V2 案例 12-18：SOX 大涨但存储芯片高开 1.61% 后收跌 0.75%，判为高开兑现', () => {
+  const r = scoreThemes(mv, minimalCfg, { aBoards: new Map([['BK1', { name: '存储芯片', prevClose: 2273.62, open: 2310.31, high: 2315.69, low: 2248.41, price: 2256.48, pct: -0.75, mainNet: 0 }]]) });
+  const t = r.themes[0];
+  assert.equal(t.direction, 'bullish');
+  assert.equal(t.gapPct, 1.61);
+  assert.equal(t.fromOpenPct, -2.33);
+  assert.equal(t.reactionTag, '高开兑现');
+  assert.equal(t.grade, 'C');
+  assert.equal(t.action, '高开兑现·回避');
+  assert.equal(r.opportunities.length, 0);
+});
+
+test('操作清单：非交易时段或A股板块未验证时，不出仓位建议和可执行机会', () => {
+  const verified = scoreThemes(mv, minimalCfg, { aBoards: new Map([['BK1', liveBoard()]]) });
+  const afterHours = buildPlaybook({ at: 1, session: { isTrading: false } }, mv, verified, null, minimalCfg);
+  assert.equal(afterHours.do.length, 0);
+  assert.match(afterHours.stance, /非交易时段/);
+  assert.match(afterHours.positionSuggestion.maxPos, /未生成仓位建议/);
+  const live = buildPlaybook({ at: 1, session: { isTrading: true } }, mv, verified, null, minimalCfg);
+  assert.equal(live.do.length, 1);
+  assert.equal(live.do[0].grade, 'A');
+  assert.match(live.do[0].condition, /不追高/);
+  const unverified = scoreThemes(mv, minimalCfg, { aBoards: null });
+  const missing = buildPlaybook({ at: 1, session: { isTrading: true } }, mv, unverified, null, minimalCfg);
+  assert.equal(missing.do.length, 0);
+  assert.equal(missing.stance, '中性/等待信号');
+});
+
+test('快讯差分：跳变与方向翻转', () => {
+  const cfg = { thresholds: { usPremove: 1 } };
+  const prev = { quotes: { at: 1, indices: [{ id: '^NDX', name: '纳指', pct: 0.2, region: 'US' }], commodities: [], stocks: [] } };
+  const cur = { quotes: { at: 2, indices: [{ id: '^NDX', name: '纳指', pct: 1.5, region: 'US' }], commodities: [], stocks: [] } };
+  assert.equal(diffSignals(prev, cur, cfg)[0].type, 'jump_up');
+  const prev2 = { quotes: { at: 1, indices: [{ id: '^NDX', name: '纳指', pct: 0.3, region: 'US' }], commodities: [], stocks: [] } };
+  const cur2 = { quotes: { at: 2, indices: [{ id: '^NDX', name: '纳指', pct: -0.3, region: 'US' }], commodities: [], stocks: [] } };
+  assert.equal(diffSignals(prev2, cur2, cfg)[0].type, 'flip_down');
+});
+
+const news = (id, title, text = title) => ({ id, title, text, source: '单测', url: '', publishedAt: 2000 + Number(id.replace(/\D/g, '') || 0) });
+
+test('新闻归类：只按标题，不被正文举例词污染', () => {
+  const items = [
+    news('a1', '首批民企应用场景项目发布', '项目覆盖人形机器人、原油、存储芯片、数据中心等多个方向'),
+    news('a2', '美光存储芯片价格大涨'),
+  ];
+  const out = classifyNews(items, { themes: config.themes, _boardName: (code) => ({ BK1036: '存储芯片' }[code] || code) });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].id, 'a2');
+  assert.ok(out[0].themeIds.includes('storage'));
+  assert.equal(out[0].polarity, 1);
+});
+
+test('新闻归类：单一高频主题不能占满全部配额，产业新闻必须保留', () => {
+  const items = [];
+  for (let i = 0; i < 25; i++) items.push(news(`f${i}`, `美联储官员讲话${i} 美元指数走弱`));
+  items.push(news('s1', '美光存储芯片价格大涨'));
+  const out = classifyNews(items, { themes: config.themes, _boardName: (code) => code });
+  const fed = out.filter((x) => x.themeIds.includes('us_fin'));
+  assert.equal(fed.length, 12);
+  assert.ok(out.some((x) => x.themeIds.includes('storage')));
+});
+
+test('同花顺映射：27 个主题全覆盖且 70 个指数代码唯一', () => {
+  assert.deepEqual(Object.keys(THS_THEME_INDICES).sort(), config.themes.map((t) => t.id).sort());
+  const codes = [...THS_MAIN_INDICES.map((x) => x.thscode), ...Object.values(THS_THEME_INDICES).flat().map(([c]) => c)];
+  assert.equal(new Set(codes).size, 70); // 27 个主题共用部分指数，去重后 70 个
+});
+
+test('同花顺备用源：指数合并保留东财广度，主题映射不冒充东方财富板块', () => {
+  const em = [{ code: '000001', name: '上证指数', price: 3600, pct: 0.5, up: 1000, down: 2000, turnover: 123 }];
+  const ths = [
+    { code: '000001', thscode: '000001.SH', name: '上证指数', price: 3610, pct: 0.2, source: 'ths', up: null, down: null },
+    { code: '399001', thscode: '399001.SZ', name: '深证成指', price: 10000, pct: -0.4, source: 'ths', up: null, down: null },
+  ];
+  const merged = mergeCnIndices(em, ths);
+  assert.equal(merged.source, 'ths+eastmoney');
+  assert.equal(merged.indices.length, 2);
+  assert.equal(merged.indices[0].price, 3610);
+  assert.equal(merged.indices[0].up, 1000);
+  assert.equal(merged.indices[0].breadthSource, 'eastmoney');
+  assert.equal(merged.indices[1].breadthSource, null);
+  const onlyThs = mergeCnIndices([], ths);
+  assert.equal(onlyThs.source, 'ths');
+  assert.equal(mergeCnIndices(null, []).source, null);
+
+  const tb = buildThemeBoards(minimalCfg, null, { themeBoards: { storage: [{ code: '886042.TI', name: '存储芯片', price: 102, open: 100.5, prevClose: 100, pct: 2, source: 'ths', mainNet: null, up: null, down: null }] } });
+  assert.equal(tb.size, 1);
+  const r = scoreThemes(mv, minimalCfg, { themeBoards: tb });
+  const t = r.themes[0];
+  assert.equal(t.aSource, 'ths');
+  assert.equal(t.aState, 'live');
+  assert.equal(t.aPct, 2);
+  assert.equal(t.grade, 'A');
+  assert.equal(t.boards[0].source, 'ths');
+});
+
+test('同花顺备用源：缺少成分广度时不伪造，情绪评分不报错且报告读取正确字段', () => {
+  const idx = [
+    { code: '000001', name: '上证指数', price: 3619.74, pct: 0.1, source: 'ths', up: null, down: null },
+    { code: '399006', name: '创业板指', price: 2338.39, pct: -1.19, source: 'ths', up: null, down: null },
+  ];
+  const cs = scoreCnSentiment(idx, config);
+  assert.equal(cs.ratio, null);
+  assert.equal(cs.totalUp, null);
+  assert.equal(cs.breadthCount, 0);
+  assert.equal(cs.totalCount, 2);
+  assert.ok(Number.isFinite(cs.score));
+  const tb = buildThemeBoards(minimalCfg, null, { themeBoards: { storage: [{ name: '存储芯片', pct: 2, source: 'ths', mainNet: null, up: null, down: null }] } });
+  const notes = buildDataNotes({ isTrading: true }, idx, tb);
+  assert.ok(notes.some((n) => n.includes('同花顺金融数据 API')));
+  assert.ok(notes.some((n) => n.includes('无主力资金/成分广度')));
+  assert.deepEqual(buildDataNotes({ isTrading: false }, idx, tb), []);
+  const tick = {
+    date: '2026-12-18', hhmm: '10:00', time: '10:00:01',
+    session: { isTrading: true, tradingDay: true, pre: false, post: false, preOpen: false },
+    analysis: {
+      market: { groups: {}, commodities: [], stocks: [] },
+      themes: [{ ...scoreThemes(mv, minimalCfg, { themeBoards: tb }).themes[0], driverAvg: 3, aPct: 2, grade: 'A', action: '强·可分歧低吸', drivers: [], logic: '测试逻辑', counter: '测试反方', risks: [], boards: [{ name: '存储芯片', pct: 2, source: 'ths', mainNet: null }], scoreDelta: null }],
+      alerts: [], a50Etf: [], cnSentiment: cs, dataIssues: ['模拟失败信息'], dataNotes: notes,
+      playbook: { stance: '测试结论', positionSuggestion: { maxPos: '未生成仓位建议', singleMax: '未生成单票仓位' }, do: [], dont: [], stopLoss: '测试止损', invalidation: '测试失效条件', disclaimer: '测试声明', calendarNotes: [] },
+    },
+  };
+  const md = renderTick(tick);
+  assert.match(md, /同花顺备用指数源未提供成分涨跌家数/);
+  assert.match(md, /模拟失败信息/);
+  assert.match(md, /同花顺指数/);
+  assert.match(md, /同花顺金融数据 API 备用源/);
+  assert.match(md, /数据说明：A股指数行情使用同花顺金融数据 API/);
+});
+
+test('V2 时间纪律：09:30–09:45 只记录，09:45 后才允许 A 级并给出建议', () => {
+  const board = new Map([['BK1', liveBoard()]]);
+  const locked = scoreThemes(mv, minimalCfg, { aBoards: board, now: Date.parse('2026-12-21T09:35:00+08:00') });
+  assert.equal(locked.openingLock, true);
+  assert.equal(locked.themes[0].grade, 'C');
+  assert.equal(locked.themes[0].action, '开盘观察期·仅记录');
+  assert.equal(locked.opportunities.length, 0);
+  const pbLocked = buildPlaybook({ at: Date.parse('2026-12-21T09:35:00+08:00'), session: { isTrading: true } }, mv, locked, null, minimalCfg);
+  assert.match(pbLocked.stance, /开盘观察期/);
+  assert.equal(pbLocked.openingLock, true);
+  assert.equal(pbLocked.do.length, 0);
+  assert.match(pbLocked.positionSuggestion.maxPos, /未生成仓位建议/);
+  const open = scoreThemes(mv, minimalCfg, { aBoards: board, now: Date.parse('2026-12-21T09:45:00+08:00') });
+  assert.equal(open.openingLock, false);
+  assert.equal(open.themes[0].grade, 'A');
+  const pbOpen = buildPlaybook({ at: Date.parse('2026-12-21T09:45:00+08:00'), session: { isTrading: true } }, mv, open, null, minimalCfg);
+  assert.equal(pbOpen.do.length, 1);
+});
+
+test('V2 隔夜时效与回吐：过期盘后不参与评分；有效盘后显示隔夜累计与回吐比例', () => {
+  const cfgUs = { ...minimalCfg, themes: [{ ...minimalCfg.themes[0], trigger: ['MU'] }] };
+  const mvUs = { indices: [], commodities: [], stocks: [{ id: 'MU', symbol: 'MU', name: '美光科技', market: 'US', pct: 7.24, ext: { pctVsClose: -6.91, ts: Date.parse('2026-12-18T09:00:00+08:00') }, state: '盘后' }] };
+  const stale = scoreThemes(mvUs, cfgUs, { now: Date.parse('2026-12-21T08:58:00+08:00') });
+  assert.equal(stale.themes[0].drivers[0].extFresh, false);
+  assert.equal(stale.themes[0].drivers[0].pct, 7.24);
+  assert.equal(stale.themes[0].drivers[0].giveback, null);
+  const fresh = scoreThemes(mvUs, cfgUs, { now: Date.parse('2026-12-18T10:00:00+08:00') });
+  assert.equal(fresh.themes[0].drivers[0].extFresh, true);
+  assert.equal(fresh.themes[0].drivers[0].pct, -6.91);
+  assert.equal(fresh.themes[0].drivers[0].giveback, 0.95);
+  assert.equal(fresh.themes[0].drivers[0].overnightTotal, -0.17);
+  assert.equal(fresh.themes[0].drivers[0].givebackText, '95%');
+});

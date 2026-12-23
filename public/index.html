@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>远望 · 外围市场监控与A股主题传导</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <div class="logo">远望<span>RADAR</span></div>
+      <div class="sub">全日制外围市场监控 · A股主题传导研究台</div>
+    </div>
+    <div class="statusbar">
+      <span class="pill" id="connPill"><i class="dot"></i><span id="connText">连接中…</span></span>
+      <span class="pill" id="sessionPill">—</span>
+      <span class="muted" id="updatedAt">—</span>
+      <button class="btn" id="btnMorning" title="立即生成一份早间汇总">生成早报</button>
+      <button class="btn" id="btnTick" title="立即刷新外围快照并重算主题">立即刷新</button>
+      <button class="btn ghost" id="btnPause">暂停监控</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="hero-main card">
+        <div class="label">当前总策略</div>
+        <div class="stance" id="stance">等待首次分析…</div>
+        <div class="meta" id="stanceMeta">—</div>
+        <div class="banner hidden" id="holidayBanner"></div>
+      </div>
+      <div class="hero-side">
+        <div class="stat card"><div class="label">A股全市场情绪</div><div class="big" id="sentScore">—</div><div class="meta" id="sentMeta">—</div></div>
+        <div class="stat card"><div class="label">核心外围（最新/常规）</div><div id="heroIndices" class="hero-indices">—</div></div>
+      </div>
+    </section>
+
+    <div class="errbar hidden" id="errBar"></div>
+
+    <nav class="tabs" id="tabs">
+      <button data-tab="board" class="active">实时看板</button>
+      <button data-tab="themes">主题机会 <span class="cnt" id="cntThemes"></span></button>
+      <button data-tab="playbook">操作判断 <span class="cnt" id="cntPlay"></span></button>
+      <button data-tab="alerts">异动告警 <span class="cnt" id="cntAlerts"></span></button>
+      <button data-tab="reports">报告中心</button>
+      <button data-tab="guide">调度说明</button>
+    </nav>
+
+    <section class="panel show" id="panel-board">
+      <div class="grid two">
+        <div class="card">
+          <h3>全球指数 <span class="hint">美股为最近常规收盘；盘前/盘后见下方重点个股</span></h3>
+          <div id="idxTables" class="scroll-x"><div class="empty">等待数据…</div></div>
+        </div>
+        <div class="card">
+          <h3>外盘期货 / 商品 / 夜盘 <span class="hint">随时段变化，非全天连续交易</span></h3>
+          <div id="commodities" class="kv-list"><div class="empty">等待数据…</div></div>
+          <h3 style="margin-top:18px">A股相关跨境ETF <span class="hint">仅辅助情绪，受溢价影响</span></h3>
+          <div id="a50etf" class="kv-list"><div class="empty">—</div></div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <h3>重点个股 <span class="hint">美股盘前/盘后阶段涨幅与常规收盘分列；亚太为最新快照（休市/午休显示最近成交）</span></h3>
+        <div class="subtabs" id="subStockTabs">
+          <button data-sub="US" class="active">美股重点</button>
+          <button data-sub="JP">日本</button>
+          <button data-sub="KR">韩国</button>
+          <button data-sub="TW">台湾</button>
+          <button data-sub="HK">港股</button>
+        </div>
+        <div id="stockTable" class="scroll-x"><div class="empty">等待数据…</div></div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-themes">
+      <div class="card">
+        <h3>主题传导评分 <span class="hint">强度 0-100 是排序刻度不是概率；V2 起隔夜只解释开盘，开盘后承接验证决定等级（防线：高开兑现不追）</span></h3>
+        <div class="legend">
+          <span><b class="g A">A</b> 外盘强 + 开盘后承接确认 + 未过热/资金广度不背离 → 才进操作清单，回踩不追高</span>
+          <span><b class="g B">B</b> 外盘偏强 + A股有承接但未达 A 级确认 → 仅观察，不进操作清单</span>
+          <span><b class="g C">C</b> 高开兑现 / 高开滞涨 / 未同步 / 过热 / 数据不全 → 不参与</span>
+        </div>
+        <div id="themeTable" class="scroll-x"><div class="empty">等待盘中分析…</div></div>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <h3>主题详情 <span class="hint">每项均给出传导逻辑与反方风险，避免只看多头理由</span></h3>
+        <div id="themeCards" class="theme-cards"><div class="empty">—</div></div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-playbook">
+      <div id="playbook" class="pb"><div class="empty">等待盘中分析…</div></div>
+    </section>
+
+    <section class="panel" id="panel-alerts">
+      <div class="card">
+        <h3>近年异动告警 <span class="hint">基于周边际变化（急升/急跌/方向翻转）与主题级别跳变；不等于买卖信号</span></h3>
+        <div id="alertsList"><div class="empty">暂无告警</div></div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-reports">
+      <div class="grid reports">
+        <div class="card">
+          <h3>报告文件 <span class="hint">runtime/reports/</span></h3>
+          <div id="reportList" class="report-list"><div class="empty">暂无报告</div></div>
+        </div>
+        <div class="card report-view"><div class="report-head"><h3 id="reportTitle">选择一份报告</h3><button class="btn ghost small" id="btnCopyReport">复制 Markdown</button></div><div id="reportBody" class="md"><div class="empty">左侧点击查看；早报、盘中报告均保存在本地。</div></div></div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-guide">
+      <div class="card md" id="guideBody">
+        <h3>调度与使用说明</h3>
+        <table class="tbl">
+          <tr><th>层</th><th>作用</th><th>何时运行</th></tr>
+          <tr><td><b>本地后台服务</b>（Windows 任务 OTC-Market-Radar）</td><td>全天轮询外围行情，A股交易时段每 5 分钟重算主题并通过 SSE 推给本页</td><td>登录 Windows 后自启；60 秒外围轮询，休市降到 5 分钟；A股时段对齐 5 分钟节拍</td></tr>
+          <tr><td><b>自动早间汇总</b>（由同一个后台服务执行）</td><td>把窗口内全球新闻 + 隔夜行情 + A股候选板块写成早报并保存</td><td>交易日的 07:00–09:15 窗口自动生成一次；重算窗口为「上一A股交易日 15:00 → 现在」。07:00 前的手工早报不占用该时段</td></tr>
+          <tr><td><b>盘中自动分析</b>（由同一个后台服务执行）</td><td>外围指数/期货/重点个股 + A股指数与板块验证 → 主题分级、条件式操作判断、异动告警</td><td>A股交易时段（09:30–11:30、13:00–15:00）每 5 分钟一次，写入报告中心并实时推送</td></tr>
+        </table>
+        <h3>常用命令</h3>
+<pre>npm start                      # 启动本地仪表板 http://127.0.0.1:8787
+npm run tick -- --force        # 立即生成一份盘中分析（打印 Markdown）
+npm run morning                # 立即生成早间汇总（打印 Markdown）
+npm run brief                  # 一行式最新摘要
+npm run doctor                 # 检查交易日历、板块字典、服务状态
+npm run install-task           # 注册 Windows 计划任务（登录自启 + 后台服务）
+npm run uninstall-task         # 移除 Windows 计划任务（不删数据）</pre>
+        <h3>数据源与局限（已在本机实测）</h3>
+        <ul>
+          <li><b>指数：</b>东方财富 push2（美股三大、日经、KOSPI、台湾加权、欧洲、澳洲、新加坡、美元指数）；腾讯港股指数（恒指/国企/恒生科技）；新浪费城半导体。</li>
+          <li><b>重点个股：</b>新浪美股 gb_（含盘前/盘后阶段字段）；腾讯日/韩/港股；东方财富台股 secid。上述均为公开网页接口，可能限流、延迟或字段变更。</li>
+          <li><b>新闻：</b>新浪财经 7×24、CNBC、NPR 商业、华尔街见闻（全球/美股/港股，免费源偶发超时，自动降级）。财联社与雅虎财经在本机实测不可用，未纳入。</li>
+          <li><b>交易时段：</b>服务用「Asia/Shanghai + 交易日历 + 各市场时段」判断；A股法定节假日需加载 holiday-cn 或手动维护 <code>data/catalog/holidays.json</code>，未加载时只按工作日判断并会在看板提示。</li>
+          <li><b>不是盯盘终端：</b>公开行情约十几秒至几十秒更新一次，重要交易决策请以券商行情终端为准；节假日日历、日历事件（央行会议/财报/GTC/CES 等）并非完整，配置中的月份提示仅为季节性提醒。</li>
+          <li><b>关于“23小时”：</b>美股常规 6.5 小时，加盘前盘后可覆盖更长时段，但期货/个股均有休市窗口；日韩台港也不是 23 小时连续交易。本系统按真实时段标注状态，不把非交易时段的最后报价当成实时涨跌。</li>
+          <li><b>研究性质：</b>规则化评分、板块映射和条件式建议仅为辅助研究，不构成投资建议，不保证准确或盈利。A股 T+1、涨跌停、板块联动衰减、追高风险均已提示。</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+  <footer class="foot">远端数据仅用于研究 · 不接交易通道 · 报告与快照只保存在本机 <code>runtime/</code></footer>
+  <script src="/app.js"></script>
+</body>
+</html>
