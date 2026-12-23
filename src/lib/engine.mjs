@@ -188,18 +188,26 @@ export function scoreThemes(marketView, cfg, { aBoards = null, themeBoards = nul
     }
     // 外盘驱动方向；若驱动均值接近 0，不给方向
     let direction = driverAvg >= cfg.thresholds.signFlipPct ? 'bullish' : driverAvg <= -cfg.thresholds.signFlipPct ? 'bearish' : 'neutral';
+    // 证据完整性：主力资金与成分广度是 A 级的必要证据。
+    // 旧实现把 null 当作「没有否决理由」，等于「没数据」=「证据通过」，同花顺源因此能凭涨幅单独升 A。
+    const evidenceMissing = [];
+    if (aState === 'live') { if (flowPct == null) evidenceMissing.push('mainNetPct'); if (breadthRatio == null) evidenceMissing.push('breadthRatio'); }
+    const evidenceComplete = aState === 'live' && evidenceMissing.length === 0;
     // A股已大涨且外盘利好 → 不追高，等回踩；外盘利好但A股板块走弱 → “背离/待验证”，只在盘中暴露机会但不追。
     let action = '观察'; let grade = 'C'; let risk = [];
     const th = cfg.thresholds;
     const flowVeto = flowPct != null ? flowPct < 0 : (netTotal != null && netTotal < 0);
     const breadthVeto = breadthRatio != null && breadthRatio < 0.4;
+    // 单板块追高：任一映射板块已达追高阈值即视为过热（均值可能仍低于阈值）
+    const boardChase = boardRows.some((b) => b.pct != null && Number.isFinite(b.pct) && b.pct >= th.aBoardChase);
     if (direction === 'bullish') {
       if (aState !== 'live') { action = '预期偏多'; grade = strength >= 66 ? 'B' : 'C'; risk.push('A股尚未开盘/未取到实时板块，需开盘后用板块承接确认'); }
       else if (reaction === 'insufficient') { action = '开盘验证数据不全·仅观察'; grade = 'C'; risk.push('缺少板块今开/昨收/现价，无法验证高开兑现；不生成机会'); }
       else if (reaction === 'fade') { action = '高开兑现·回避'; grade = 'C'; risk.push(`高开 ${pct(gapPct)} 后自开盘 ${pct(fromOpenPct)}，开盘承接失败；不追、不补`); }
       else if (openingLock) { action = '开盘观察期·仅记录'; grade = 'C'; risk.push('09:30–09:45 只记录开盘与承接，不出新机会；09:45 后再评估'); }
-      else if (aPct >= th.aBoardChase) { action = '不追高·等回踩'; grade = 'C'; risk.push(`A股对应板块已涨 ${pct(aPct)}，利好可能已部分定价`); }
-      else if (strength >= 68 && aPct >= or.confirmMinDayPct && fromOpenPct >= or.confirmFromOpenPct && !flowVeto && !breadthVeto) { action = '强·承接确认'; grade = 'A'; risk.push('仅当分歧回踩不破开盘价/分时均线时小仓试错；不追高，不重仓'); }
+      else if (aPct >= th.aBoardChase || boardChase) { action = '不追高·等回踩'; grade = 'C'; risk.push(`A股对应板块已涨 ${pct(aPct)}${boardChase && aPct < th.aBoardChase ? '（其中单个映射板块已达追高阈值）' : ''}，利好可能已部分定价`); }
+      else if (strength >= 68 && aPct >= or.confirmMinDayPct && fromOpenPct >= or.confirmFromOpenPct && evidenceComplete && !flowVeto && !breadthVeto) { action = '强·承接确认'; grade = 'A'; risk.push('仅当分歧回踩不破开盘价/分时均线时小仓试错；不追高，不重仓'); }
+      else if (strength >= 68 && aPct >= or.confirmMinDayPct && fromOpenPct >= or.confirmFromOpenPct && !evidenceComplete) { action = '偏强·证据不全·仅观察'; grade = 'B'; risk.push(`缺少 ${evidenceMissing.join('、')}，无法确认资金与广度承接；仅观察，不进入操作清单`); }
       else if (strength >= 68 && aPct >= or.watchMinDayPct && fromOpenPct >= or.watchFromOpenPct) { action = '偏强·仅观察等确认'; grade = 'B'; risk.push('A股有承接但未达A级确认；仅观察，不进入操作清单'); }
       else if (aPct >= 1.0) { action = reaction === 'stall' ? '高开滞涨·观察' : '冲高未承接·观察'; grade = 'C'; risk.push('A股涨幅主要来自开盘缺口，开盘后承接不足；不追'); }
       else if (aPct >= 0.25 && corroborated) { action = '偏多·观察'; grade = 'C'; risk.push('A股映射涨幅温和，尚未形成可确认的承接'); }
@@ -213,13 +221,13 @@ export function scoreThemes(marketView, cfg, { aBoards = null, themeBoards = nul
     } else {
       if (aState === 'live' && Math.abs(aPct) >= 1.2) { action = aPct > 0 ? 'A股独立走强·按内部逻辑' : 'A股走弱·按内部逻辑'; grade = 'C'; }
     }
-    if (grade === 'A' && aBoardRowsParse(boardRows)?.chase) action = '强·不追高等回踩';
     if (aState === 'live' && boardRows.length && Math.abs(aPct) >= 2 && direction !== 'neutral') risk.push('板块日内波动较大，注意仓位与止盈');
     // 变化量（较上次分析）
     let scoreDelta = null; if (prevScore != null) scoreDelta = round(strength - prevScore, 1);
     results.push({
       id: theme.id, name: theme.name, direction, driverAvg, strength, scoreDelta, grade, action, aState, aPct, corroborated,
       gapPct, fromOpenPct, reaction, reactionTag, breadthRatio, mainNetPct: flowPct, netTotal, aOpenCount,
+      evidenceComplete, evidenceMissing,
       boards: boardRows, aSource: aState === 'live' ? aSource : null, drivers: drivers.map((d) => ({ ...d, pctText: pct(d.pct), closeText: d.closePct != null ? pct(d.closePct) : null, givebackText: d.giveback != null ? `${Math.round(d.giveback * 100)}%` : null, overnightText: d.overnightTotal != null ? pct(d.overnightTotal) : null, deltaText: d.delta != null ? (d.delta > 0 ? '+' : '') + d.delta.toFixed(2) + 'pp' : null })),
       logic: theme.logic, counter: theme.counter, risks: risk, trigger: theme.trigger,
     });
@@ -231,7 +239,6 @@ export function scoreThemes(marketView, cfg, { aBoards = null, themeBoards = nul
   const risks = results.filter((t) => t.direction === 'bearish' && t.strength <= 45).sort((a, b) => rankBear(a) - rankBear(b));
   return { themes: results, opportunities, risks, openingLock };
 }
-function aBoardRowsParse(rows) { return { chase: !!rows?.some((b) => b.pct != null && b.pct >= 4) }; }
 function rankBull(t) {
   const map = { A: 3, B: 2, C: 1 }; const a = map[t.grade] || 0;
   const boardOk = t.aState === 'live' && t.corroborated && t.aPct != null ? t.aPct : 0;
@@ -370,25 +377,28 @@ export function buildPlaybook(snapshot, marketView, themeView, cnSentiment, cfg)
   const th = cfg.thresholds; const now = snapshot.at;
   const state = marketStateCN(now, cfg, snapshot);
   const isTrading = !!state?.isTrading;
+  // 交易日历未覆盖该日期时，只采集不分析：不出机会、不出观察名单、不给仓位建议。
+  const calendarBlocked = state?.analysisAllowed === false;
   // 只有 A 股交易时段且映射板块已实时验证的机会，才进入可操作清单。
   // 盘前/午休/收盘后或板块行情缺失时，只保留主题预判，不给仓位与执行动作。
   const verified = (t) => t.aState === 'live';
   // V2：只有 A 级进入可执行清单；B 级只做观察名单，不再写“轻仓试错”。
   const locked = !!themeView.openingLock;
-  const pos = isTrading && !locked ? themeView.opportunities.filter((t) => verified(t) && t.grade === 'A').slice(0, 5) : [];
-  const watch = isTrading && !locked ? themeView.opportunities.filter((t) => verified(t) && t.grade === 'B').slice(0, 5) : [];
-  const neg = isTrading ? themeView.risks.filter(verified).slice(0, 4) : [];
-  const fading = isTrading ? themeView.themes.filter((t) => verified(t) && t.direction === 'bullish' && t.reaction === 'fade').slice(0, 4) : [];
+  const pos = isTrading && !locked && !calendarBlocked ? themeView.opportunities.filter((t) => verified(t) && t.grade === 'A').slice(0, 5) : [];
+  const watch = isTrading && !locked && !calendarBlocked ? themeView.opportunities.filter((t) => verified(t) && t.grade === 'B').slice(0, 5) : [];
+  const neg = isTrading && !calendarBlocked ? themeView.risks.filter(verified).slice(0, 4) : [];
+  const fading = isTrading && !calendarBlocked ? themeView.themes.filter((t) => verified(t) && t.direction === 'bullish' && t.reaction === 'fade').slice(0, 4) : [];
   const riskLevel = cnSentiment ? cnSentiment.score : null;
   let stance = isTrading ? '中性/等待信号' : '非交易时段·仅作预判（等待A股实时验证）';
-  if (locked) stance = '开盘观察期（09:30–09:45 只记录，不出新机会）';
+  if (calendarBlocked) stance = '交易日历未覆盖该日期·仅采集不分析（请更新 a_trade_dates.json）';
+  else if (locked) stance = '开盘观察期（09:30–09:45 只记录，不出新机会）';
   else if (isTrading && pos.some((t) => t.grade === 'A') && (!cnSentiment || cnSentiment.score >= 45)) stance = '结构性进攻（A级主题分歧低吸）';
   else if (isTrading && neg.length >= 2 && neg.some((t) => t.grade === 'B')) stance = '防守优先（回避弱势映射）';
   else if (isTrading && pos.length && !neg.length) stance = '偏多·轻仓试错';
   else if (isTrading && neg.length && !pos.length) stance = '偏空·控制仓位';
   return {
-    at: now, sessionState: state, stance, openingLock: locked,
-    positionSuggestion: !isTrading ? { maxPos: '未生成仓位建议；等待A股交易时段实时验证', singleMax: '—' } : locked ? { maxPos: '未生成仓位建议；09:30–09:45 只记录开盘与承接，09:45 后再评估', singleMax: '—' } : stance.startsWith('结构性进攻') ? { maxPos: '建议研究仓位上限 50%-60%（按个人风险承受能力自行下调）', singleMax: '单一主题≤20%，单只个股不做重仓' } : stance.startsWith('防守') || stance.startsWith('偏空') ? { maxPos: '建议总仓位≤30%，优先降暴露而非补仓', singleMax: '不新增弱势映射方向' } : { maxPos: '建议总仓位 30%-50%，以回踩低吸为主，不追高', singleMax: '单一主题≤15%' },
+    at: now, sessionState: state, stance, openingLock: locked, calendarBlocked,
+    positionSuggestion: !isTrading ? { maxPos: '未生成仓位建议；等待A股交易时段实时验证', singleMax: '—' } : calendarBlocked ? { maxPos: '未生成仓位建议；交易日历未覆盖该日期，仅采集外围行情', singleMax: '—' } : locked ? { maxPos: '未生成仓位建议；09:30–09:45 只记录开盘与承接，09:45 后再评估', singleMax: '—' } : stance.startsWith('结构性进攻') ? { maxPos: '建议研究仓位上限 50%-60%（按个人风险承受能力自行下调）', singleMax: '单一主题≤20%，单只个股不做重仓' } : stance.startsWith('防守') || stance.startsWith('偏空') ? { maxPos: '建议总仓位≤30%，优先降暴露而非补仓', singleMax: '不新增弱势映射方向' } : { maxPos: '建议总仓位 30%-50%，以回踩低吸为主，不追高', singleMax: '单一主题≤15%' },
     do: pos.length ? pos.map((t) => ({ id: t.id, name: t.name, grade: t.grade, action: t.action, strength: t.strength, aPct: t.aPct, gapPct: t.gapPct, fromOpenPct: t.fromOpenPct, reactionTag: t.reactionTag, boards: t.boards.slice(0, 3).map((b) => b.name), trigger: t.drivers.slice(0, 3).map((d) => `${d.name} ${d.pctText}`), condition: `${t.aSource === 'ths' ? '同花顺映射指数' : 'A股板块'}开盘后承接已确认（自开盘 ${pct(t.fromOpenPct)}，涨幅未过热）；只在分歧回踩不破开盘价/分时均线时考虑小仓试错，不追高，不重仓；主力资金与成分广度缺失时需另行确认` })) : [],
     watch: watch.length ? watch.map((t) => ({ id: t.id, name: t.name, grade: t.grade, action: t.action, strength: t.strength, aPct: t.aPct, gapPct: t.gapPct, fromOpenPct: t.fromOpenPct, reactionTag: t.reactionTag, boards: t.boards.slice(0, 3).map((b) => b.name), trigger: t.drivers.slice(0, 3).map((d) => `${d.name} ${d.pctText}`), condition: '仅观察，不进入操作清单；等后续 5 分钟档位出现承接确认再评估' })) : [],
     dont: [

@@ -12,21 +12,33 @@ export const WEEKDAY_ZH = { Mon: '周一', Tue: '周二', Wed: '周三', Thu: '�
 
 export function isWeekday(now) { return !['Sat', 'Sun'].includes(shParts(now).weekday); }
 
-export function aSession(now, cfg, holidays = {}) {
+// cal: { dates, nameByDate, known, year, tradeDates:Set, tradeDateRange:{from,to} }
+// 判定优先级：已加载的 A 股交易日历（唯一权威） > holiday-cn 法定节假日 > 工作日规则（显式标注未覆盖）。
+export function aSession(now, cfg, cal = {}) {
   const p = shParts(now);
-  const holiday = holidays.dates?.includes(p.date) ? (holidays.nameByDate?.[p.date] || p.date) : null;
+  const year = +p.date.slice(0, 4);
+  const holiday = cal.dates?.includes(p.date) ? (cal.nameByDate?.[p.date] || p.date) : null;
   const weekend = !isWeekday(now);
-  const calendarCovered = holidays.known !== false && (holidays.year == null || holidays.year === +p.date.slice(0, 4));
-  // 日历未覆盖的年份/日期退化到“周一至周五 + 无已知节假日”，并显式标注 calendarKnown=false，便于人工复核
-  const tradingDay = !weekend && !holiday;
+  const range = cal.tradeDateRange || null;
+  const hasTradeCal = cal.tradeDates instanceof Set && !!range;
+  const covered = hasTradeCal && p.date >= range.from && p.date <= range.to;
+  const holidayCovered = cal.known !== false && (cal.year == null || cal.year === year);
+  // 未提供交易日历（老调用方/单测）时保持旧行为：按工作日 + 已知节假日判断，不阻断分析
+  const calendarKnown = hasTradeCal ? covered : holidayCovered;
+  // 日历覆盖范围内：以交易日历为准（能识别调休与法定假日）；否则退化到「周一至周五 + 已知节假日」
+  const tradingDay = covered ? cal.tradeDates.has(p.date) : (!weekend && !holiday);
   const m = Math.floor(p.seconds / 60);
   const s = cfg.tradingSession;
-  const isTrading = tradingDay && ((m >= toMin(s.morning[0]) && m < toMin(s.morning[1])) || (m >= toMin(s.afternoon[0]) && m < toMin(s.afternoon[1])));
+  const inSession = (m >= toMin(s.morning[0]) && m < toMin(s.morning[1])) || (m >= toMin(s.afternoon[0]) && m < toMin(s.afternoon[1]));
+  // 已加载交易日历但该日期超出覆盖范围：宁可只采集不分析，也不把未知日期当交易日写账本、出机会。
+  const analysisAllowed = hasTradeCal ? covered : true;
+  const isTrading = tradingDay && inSession && analysisAllowed;
   const pre = tradingDay && m >= toMin(cfg.previewSession.start) && m < toMin(cfg.previewSession.end);
   const post = tradingDay && m >= toMin(s.afternoon[1]) && m < toMin(s.afternoon[1]) + 30;
   const preOpen = tradingDay && m >= toMin(cfg.previewSession.start) - 45 && !isTrading && !pre;
   const morningBrief = tradingDay && m >= toMin(cfg.morningWindow.start) && m <= toMin(cfg.morningWindow.end);
-  return { ...p, holiday: holiday || null, weekend, tradingDay, isTrading, pre, post, preOpen, morningBrief, calendarKnown: calendarCovered, calendarNote: calendarCovered ? null : '该年度法定节假日日历未加载，仅按工作日规则判断；请以交易所公告为准', minutes: m };
+  const calendarNote = calendarKnown ? null : (range && p.date > range.to ? `交易日历仅覆盖到 ${range.to}，${p.date} 未覆盖：本次只采集外围行情，不做A股验证、不生成机会、不写研究账本；请更新 data/catalog/a_trade_dates.json` : '该年度法定节假日日历未加载，仅按工作日规则判断；请以交易所公告为准');
+  return { ...p, holiday: holiday || null, weekend, tradingDay, isTrading, pre, post, preOpen, morningBrief, calendarKnown, analysisAllowed, calendarSource: covered ? 'a_trade_dates' : holidayCovered ? 'holiday-cn' : 'weekday-rule', calendarNote, minutes: m };
 }
 
 // 盘中分析节拍：交易时段内，当前 5 分钟档未分析则 1.2s 后触发；已分析则对齐到下一档 +1.5s。

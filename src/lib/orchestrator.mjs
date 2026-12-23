@@ -13,12 +13,23 @@ const GRADE_ORDER = { A: 3, B: 2, C: 1 };
 
 export function loadRuntimeCatalog() { return { ...loadCatalog(), holidaysData: loadHolidays() }; }
 
+// 传给 aSession 的日历：优先使用已导出的 A 股交易日历（唯一权威，覆盖调休与法定假日）。
+export function sessionCalendar(cat) {
+  const h = cat?.holidaysData || { dates: [], known: false };
+  const dates = cat?.dates || [];
+  const hasCal = dates.length > 0 && !!cat?.datesSet;
+  return {
+    dates: h.dates || [], nameByDate: h.nameByDate || {}, known: !!h.known, year: h.year ?? null,
+    tradeDates: hasCal ? cat.datesSet : null,
+    tradeDateRange: hasCal ? { from: dates[0], to: dates[dates.length - 1] } : null,
+  };
+}
+
 export async function collectSnapshot(cfg = config, runtimeCatalog = null) {
   const cat = runtimeCatalog || loadRuntimeCatalog();
   const [q, a50] = await Promise.all([fetchAllQuotes(cfg), fetchA50Etf(cfg)]);
-  const at = Date.now(); const holidays = cat.holidaysData?.known ? cat.holidaysData : { dates: [], known: false, scheduleKnown: false };
-  const session = aSession(new Date(at), cfg, cat.datesSet?.size ? { dates: [], known: holidays.known, ...holidays } : holidays);
-  // 对 A 股日历：holiday-cn 只覆盖法定节假日（不覆盖周末），对交易日判断足够。
+  const at = Date.now();
+  const session = aSession(new Date(at), cfg, sessionCalendar(cat));
   const snapshot = { at, quoteAtMs: q.at, fetchedAt: at, session, quotes: q.quotes, fetchErrors: q.errors, a50Etf: a50 || [] };
   await ensureDirs(); await store.saveSnapshot(snapshot);
   return snapshot;
@@ -84,7 +95,7 @@ export async function analyzeTick({ snapshot = null, cnIndices = null, cnBoards 
   if (cnBoards === null) { try { cnBoards = await fetchBoardSet(cfg, snapshot, cat); } catch { cnBoards = null; } }
   // 以“分析时刻”的北京时间为准，不信任快照内嵌的旧 session：
   // 60 秒内的盘前/午休快照会在 09:30/13:00 首个 tick 被复用，旧 session 会把交易时段误判为休市。
-  const session = aSession(new Date(now), cfg, cat.holidaysData?.known ? cat.holidaysData : { dates: [], known: false });
+  const session = aSession(new Date(now), cfg, sessionCalendar(cat));
   if (session.isTrading && (cnIndices === null || cnBoards === null) && !thsMarket) {
     try { thsMarket = await fetchThsMarket(); } catch { thsMarket = null; }
   }
@@ -115,8 +126,12 @@ async function fetchBoardSet(cfg, snapshot, cat) {
 export async function runTick({ cfg = config, now = Date.now(), force = false, persist = true, notify = true } = {}) {
   await ensureDirs();
   const cat = loadRuntimeCatalog();
-  const session = aSession(new Date(now), cfg, cat.holidaysData?.known ? cat.holidaysData : { dates: [], known: false });
+  const cal = sessionCalendar(cat);
+  const session = aSession(new Date(now), cfg, cal);
   const part = shParts(new Date(now));
+  const step = cfg.tickAnalysisMinutes || 5;
+  const slot = Math.floor(part.minutes / step) * step;
+  const slotKey = `${part.date} ${slot}`;
   // 采集：60 秒内的快照直接复用，避免重复打接口
   const prevs = await store.lastSnapshots(3); const lastSnap = prevs[0];
   let latest = null; let prevSnap = null;
@@ -133,9 +148,9 @@ export async function runTick({ cfg = config, now = Date.now(), force = false, p
     thsMarket = thsS.status === 'fulfilled' ? thsS.value : null;
     cnIndices = mergeCnIndices(ci, thsMarket?.indices).indices;
   }
-  const result = await analyzeWithData({ snapshot: latest, cnIndices, cnBoards, thsMarket, alerts, cfg, now, cat });
+  const result = await analyzeWithData({ snapshot: latest, cnIndices, cnBoards, thsMarket, alerts, cfg, now, cat, cal });
   const { analysis: a } = result;
-  const tick = { id: `tick-${now}`, at: now, date: part.date, hhmm: part.hhmm, time: part.hhmmss, session, analysis: a, cnIndices, cnBoards: cnBoards?.map(compactBoard), thsMeta: thsMarket ? { fetchedAt: thsMarket.fetchedAt, timestamp: thsMarket.timestamp, returnedCount: thsMarket.returnedCount, requestedCount: thsMarket.requestedCount, missingCodes: thsMarket.missingCodes } : null, alerts, changed: [], kind: 'tick' };
+  const tick = { id: `slot-${slotKey.replace(/[^\w]/g, '-')}`, slotKey, at: now, date: part.date, hhmm: part.hhmm, time: part.hhmmss, session, analysis: a, cnIndices, cnBoards: cnBoards?.map(compactBoard), thsMeta: thsMarket ? { fetchedAt: thsMarket.fetchedAt, timestamp: thsMarket.timestamp, returnedCount: thsMarket.returnedCount, requestedCount: thsMarket.requestedCount, missingCodes: thsMarket.missingCodes } : null, alerts, changed: [], kind: 'tick' };
   // 相对上一周期的变化
   const prevTick = await store.latestTick(); if (prevTick?.analysis) tick.changed = diffTick(prevTick, tick);
   tick.markdown = renderTick(tick);
@@ -143,15 +158,16 @@ export async function runTick({ cfg = config, now = Date.now(), force = false, p
     tick.reportFile = await store.saveReport(`tick-${part.date.replace(/-/g, '')}.md`, tick.markdown);
     await store.saveTick(part.date, tick);
     await pruneOldSnapshots(cfg);
-    // 研究账本：不阻断主流程；失败只记在返回结果，便于排查。
-    try { const led = await recordTickSignals(tick); tick.researchLedger = { signals: led.signals, ruleVersion: led.ruleVersion, evidenceSha256: led.evidenceSha256 }; }
+    // 研究账本：只在 A 股交易时段且日历已覆盖时写入；同一 5 分钟档位幂等覆盖。
+    // 失败只记在返回结果，不阻断主流程。
+    try { const led = await recordTickSignals(tick, { stepMinutes: step }); tick.researchLedger = { signals: led.signals, skipped: led.skipped, slotKey: led.slotKey, ruleVersion: led.ruleVersion, evidenceSha256: led.evidenceSha256 }; }
     catch (e) { tick.researchLedger = { error: String(e?.message || e).slice(0, 200) }; }
   }
   tick.notify = notify && (force || tick.changed.some((c) => c.level >= 1 || c.type === 'graded'));
   return { tick, snapshot: { ...latest, session }, prevSnapshot: prevSnap };
 }
 
-async function analyzeWithData({ snapshot, cnIndices, cnBoards, thsMarket = null, alerts, cfg, now, cat }) {
+async function analyzeWithData({ snapshot, cnIndices, cnBoards, thsMarket = null, alerts, cfg, now, cat, cal = null }) {
   const marketView = buildMarketView(snapshot, cfg);
   const aBoardsMap = boardMap(cnBoards);
   const themeBoards = buildThemeBoards(cfg, cnBoards, thsMarket);
@@ -163,7 +179,7 @@ async function analyzeWithData({ snapshot, cnIndices, cnBoards, thsMarket = null
   // scoreThemes 内已按 prevSnapshot 算驱动变化；主题分变化用上一条 tick
   for (const t of themeView.themes) if (prevScore[t.id] != null) t.scoreDelta = round(t.strength - prevScore[t.id], 1);
   const cnSentiment = scoreCnSentiment(cnIndices, cfg);
-  const session = aSession(new Date(now), cfg, cat.holidaysData?.known ? cat.holidaysData : { dates: [], known: false });
+  const session = aSession(new Date(now), cfg, cal || sessionCalendar(cat));
   const playbook = buildPlaybook({ at: snapshot.at, session }, marketView, themeView, cnSentiment, cfg);
   const al = (alerts || []).map((a) => ({ ...a, alertText: `${ALERT_ZH[a.type] || '异动'}：${a.name} ${a.pctPrev > 0 ? '+' : ''}${a.pctPrev}% → ${a.pctNow > 0 ? '+' : ''}${a.pctNow}%（${a.deltaPp > 0 ? '+' : ''}${a.deltaPp}pp）` }));
   const dataIssues = buildDataIssues(snapshot, session, cnSentiment, themeBoards);
@@ -204,7 +220,7 @@ export async function runMorning({ cfg = config, now = Date.now(), reportTime = 
   const date = p.date; const weekdayZh = WEEKDAY_ZH[p.weekday] || '';
   // 新闻窗口：若现在是周一早上，往前找到上周五 15:00；否则看昨天/之前最近交易日 15:00。若当前时间早于 15:00，仍回溯到上个交易日 15:00。
   const snap = await collectSnapshot(cfg, cat);
-  let cnIndices = null; let cnBoards = null; const session = aSession(new Date(at), cfg, cat.holidaysData?.known ? cat.holidaysData : { dates: [], known: false });
+  let cnIndices = null; let cnBoards = null; const session = aSession(new Date(at), cfg, sessionCalendar(cat));
   // 若刚好在盘前/开盘前，A 股实时数据仅在 09:15 以后有意义；早报不依赖 A 股实时。
   const prevDayStr = prevTradingDay(date, cat.datesSet?.size ? cat.dates : null);
   let fromTs = Date.parse(`${prevDayStr}T15:00:00+08:00`); let windowNote = `${prevDayStr} 15:00 → ${date} ${p.hhmm}`;

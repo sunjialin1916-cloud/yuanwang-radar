@@ -7,6 +7,11 @@ import { buildPlaybook, classifyNews, diffSignals, marketState, scoreCnSentiment
 import { mergeCnIndices, buildThemeBoards, buildDataNotes } from '../src/lib/orchestrator.mjs';
 import { THS_MAIN_INDICES, THS_THEME_INDICES } from '../src/ths-map.mjs';
 import { renderTick } from '../src/lib/reports.mjs';
+import { recordTickSignals, RULE_VERSION, RESEARCH_SCHEMA } from '../src/research/ledger.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 test('新浪外盘期货：昨结与涨跌幅', () => {
   const f = new Array(14).fill('');
@@ -120,7 +125,7 @@ test('主题引擎：早报无实时板块时保留中文候选，但不冒充�
   assert.equal(r.opportunities[0].id, 'storage');
 });
 
-const liveBoard = (over = {}) => ({ name: '存储芯片', price: 102, open: 100.5, high: 102.5, low: 100.2, prevClose: 100, pct: 2, mainNet: 1e8, ...over });
+const liveBoard = (over = {}) => ({ name: '存储芯片', price: 102, open: 100.5, high: 102.5, low: 100.2, prevClose: 100, pct: 2, mainNet: 1e8, mainNetPct: 1.2, up: 20, down: 10, ...over });
 
 test('主题引擎：A股实时验证可以升级为A级，过热则降为C级不进入机会', () => {
   const live = scoreThemes(mv, minimalCfg, { aBoards: new Map([['BK1', liveBoard()]]) });
@@ -248,7 +253,11 @@ test('同花顺备用源：指数合并保留东财广度，主题映射不冒�
   assert.equal(t.aSource, 'ths');
   assert.equal(t.aState, 'live');
   assert.equal(t.aPct, 2);
-  assert.equal(t.grade, 'A');
+  // P0-2：同花顺源缺主力资金与成分广度，证据不全不得升 A，最高只给 B 且不进操作清单
+  assert.equal(t.grade, 'B');
+  assert.equal(t.evidenceComplete, false);
+  assert.ok(t.evidenceMissing.includes('mainNetPct'));
+  assert.ok(t.evidenceMissing.includes('breadthRatio'));
   assert.equal(t.boards[0].source, 'ths');
 });
 
@@ -318,4 +327,109 @@ test('V2 隔夜时效与回吐：过期盘后不参与评分；有效盘后显�
   assert.equal(fresh.themes[0].drivers[0].giveback, 0.95);
   assert.equal(fresh.themes[0].drivers[0].overnightTotal, -0.17);
   assert.equal(fresh.themes[0].drivers[0].givebackText, '95%');
+});
+
+// ===================== P0 回归测试（2026-12-23 代码评审后新增） =====================
+
+test('P0-1 账本幂等：同一 5 分钟档位重复写入只保留一行，非交易时段不写账本', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'radar-ledger-'));
+  const dbFile = path.join(dir, 'research.db');
+  const init = () => { const db = new DatabaseSync(dbFile); db.exec(RESEARCH_SCHEMA); return db; };
+  const theme = { id: 'storage', name: '存储芯片', grade: 'A', action: '强·承接确认', direction: 'bullish', strength: 72, driverAvg: 2.1, aState: 'live', aSource: 'eastmoney', gapPct: 0.5, fromOpenPct: 1.2, reaction: 'confirm', reactionTag: '承接走强', aPct: 2, mainNetPct: 1.1, breadthRatio: 0.6, boards: [], drivers: [], risks: [] };
+  const mkTick = (at, slotKey, isTrading) => ({ at, date: '2026-12-23', hhmm: '10:45', slotKey, session: { isTrading, tradingDay: isTrading }, analysis: { at, themes: [theme], playbook: { do: [{ id: 'storage' }], watch: [] }, cnSentiment: null, alerts: [] }, alerts: [] });
+  const count = () => { const db = init(); try { return { sig: db.prepare('SELECT COUNT(*) c FROM signal_ledger').get().c, meta: db.prepare("SELECT COUNT(*) c FROM research_meta WHERE kind='tick_record'").get().c }; } finally { db.close(); } };
+
+  const a = recordTickSignals(mkTick(Date.parse('2026-12-23T10:45:01+08:00'), '2026-12-23 645', true), { init, evidenceRoot: dir });
+  assert.equal(a.signals, 1);
+  assert.equal(a.skipped, undefined);
+  // 同一档位 57 秒后再写一次：必须覆盖而不是新增
+  const b = recordTickSignals(mkTick(Date.parse('2026-12-23T10:45:58+08:00'), '2026-12-23 645', true), { init, evidenceRoot: dir });
+  assert.equal(b.signals, 1);
+  assert.deepEqual(count(), { sig: 1, meta: 1 });
+  // 非交易时段（手工触发）不写账本
+  const c = recordTickSignals(mkTick(Date.parse('2026-12-23T18:14:00+08:00'), '2026-12-23 1094', false), { init, evidenceRoot: dir });
+  assert.equal(c.signals, 0);
+  assert.equal(c.skipped, 'non-trading-session');
+  assert.deepEqual(count(), { sig: 1, meta: 1 });
+  // 另一档位正常新增
+  const d = recordTickSignals(mkTick(Date.parse('2026-12-23T10:50:01+08:00'), '2026-12-23 650', true), { init, evidenceRoot: dir });
+  assert.equal(d.signals, 1);
+  assert.deepEqual(count(), { sig: 2, meta: 2 });
+  const db = init();
+  try { assert.equal(db.prepare('SELECT rule_version FROM signal_ledger LIMIT 1').get().rule_version, RULE_VERSION); } finally { db.close(); }
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('P0-2 证据完整性：缺主力资金或成分广度时不得升 A，最高只给 B 且标注缺失字段', () => {
+  const full = scoreThemes(mv, minimalCfg, { aBoards: new Map([['BK1', liveBoard()]]) });
+  assert.equal(full.themes[0].grade, 'A');
+  assert.equal(full.themes[0].evidenceComplete, true);
+  assert.deepEqual(full.themes[0].evidenceMissing, []);
+  // 缺广度
+  const noBreadth = scoreThemes(mv, minimalCfg, { aBoards: new Map([['BK1', liveBoard({ up: null, down: null })]]) });
+  const tb = noBreadth.themes[0];
+  assert.equal(tb.grade, 'B');
+  assert.equal(tb.evidenceComplete, false);
+  assert.deepEqual(tb.evidenceMissing, ['breadthRatio']);
+  assert.match(tb.action, /证据不全/);
+  // 缺主力资金
+  const noFlow = scoreThemes(mv, minimalCfg, { aBoards: new Map([['BK1', liveBoard({ mainNet: null, mainNetPct: null })]]) });
+  assert.equal(noFlow.themes[0].grade, 'B');
+  assert.deepEqual(noFlow.themes[0].evidenceMissing, ['mainNetPct']);
+  // 两者都缺（同花顺源）
+  const neither = scoreThemes(mv, minimalCfg, { aBoards: new Map([['BK1', liveBoard({ mainNet: null, mainNetPct: null, up: null, down: null })]]) });
+  assert.equal(neither.themes[0].grade, 'B');
+  assert.deepEqual(neither.themes[0].evidenceMissing.sort(), ['breadthRatio', 'mainNetPct']);
+  // 证据不全的 B 级不得进入操作清单
+  const pb = buildPlaybook({ at: Date.parse('2026-12-23T10:00:00+08:00'), session: { isTrading: true } }, mv, neither, null, minimalCfg);
+  assert.equal(pb.do.length, 0);
+  assert.equal(pb.watch.length, 1);
+});
+
+test('P0-3 追高降级：任一映射板块涨幅达追高阈值时不得保留 A 级，也不得进操作清单', () => {
+  const cfg2 = { ...minimalCfg, themes: [{ ...minimalCfg.themes[0], boards: ['BK1', 'BK2'] }] };
+  const boards = new Map([
+    ['BK1', liveBoard({ name: 'A', price: 104.2, open: 100.5, prevClose: 100, pct: 4.2 })],
+    ['BK2', liveBoard({ name: 'B', price: 100.6, open: 100.1, prevClose: 100, pct: 0.6 })],
+  ]);
+  const r = scoreThemes(mv, cfg2, { aBoards: boards, now: Date.parse('2026-12-23T10:00:00+08:00') });
+  const t = r.themes[0];
+  assert.equal(t.aPct, 2.4); // 均值未达追高阈值，但单板块已达
+  assert.equal(t.grade, 'C');
+  assert.match(t.action, /不追高/);
+  assert.equal(r.opportunities.length, 0);
+  const pb = buildPlaybook({ at: Date.parse('2026-12-23T10:00:00+08:00'), session: { isTrading: true } }, mv, r, null, cfg2);
+  assert.equal(pb.do.length, 0);
+  assert.equal(pb.watch.length, 0);
+});
+
+test('P0-4 交易日历：已加载的 A 股交易日历决定是否交易日；未覆盖日期只采集不分析', () => {
+  const dates = ['2026-12-22', '2026-12-23', '2026-12-24'];
+  const cal = { dates: [], known: false, tradeDates: new Set(dates), tradeDateRange: { from: '2026-12-01', to: '2026-12-31' } };
+  const s = aSession(new Date('2026-12-23T10:00:00+08:00'), config, cal); // 周三 10:00
+  assert.equal(s.tradingDay, true);
+  assert.equal(s.isTrading, true);
+  assert.equal(s.calendarKnown, true);
+  assert.equal(s.analysisAllowed, true);
+  // 2026-12-25 周五：日历覆盖范围内但不是交易日 → 休市
+  const holiday = aSession(new Date('2026-12-25T10:00:00+08:00'), config, cal);
+  assert.equal(holiday.tradingDay, false);
+  assert.equal(holiday.isTrading, false);
+  assert.equal(holiday.calendarKnown, true);
+  // 2027-01-04 周一：超出日历范围 → 只采集不分析
+  const uncovered = aSession(new Date('2027-01-04T10:00:00+08:00'), config, cal);
+  assert.equal(uncovered.calendarKnown, false);
+  assert.equal(uncovered.analysisAllowed, false);
+  assert.equal(uncovered.isTrading, false);
+  assert.match(uncovered.calendarNote, /未覆盖/);
+  // 未提供交易日历时的旧行为保持兼容
+  const legacy = aSession(new Date('2026-12-23T10:00:00+08:00'), config, { dates: [], known: false });
+  assert.equal(legacy.isTrading, true);
+  assert.equal(legacy.analysisAllowed, true);
+  // 日历未覆盖时不得生成操作清单
+  const tv = scoreThemes(mv, minimalCfg, { aBoards: new Map([['BK1', liveBoard()]]) });
+  const pb = buildPlaybook({ at: Date.parse('2027-01-04T10:00:00+08:00'), session: uncovered }, mv, tv, null, minimalCfg);
+  assert.equal(pb.do.length, 0);
+  assert.equal(pb.watch.length, 0);
+  assert.match(pb.stance, /日历未覆盖/);
 });

@@ -3,7 +3,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { config } from './config.mjs';
-import { runTick, runMorning, collectSnapshot, replaySnapshots, loadRuntimeCatalog } from './lib/orchestrator.mjs';
+import { runTick, runMorning, collectSnapshot, replaySnapshots, loadRuntimeCatalog, sessionCalendar } from './lib/orchestrator.mjs';
 import { shParts, aSession } from './lib/time.mjs';
 import { store } from './lib/store.mjs';
 
@@ -37,13 +37,13 @@ try {
   } else if (cmd === 'collect') {
     const s = await collectSnapshot(config); out(JSON.stringify({ at: s.at, session: s.session, indices: s.quotes.indices.length, commodities: s.quotes.commodities.length, stocks: s.quotes.stocks.length, errors: s.fetchErrors }, null, 2));
   } else if (cmd === 'doctor') {
-    const cat = loadRuntimeCatalog(); const now = Date.now(); const session = aSession(new Date(now), config, cat.holidaysData?.known ? { ...cat.holidaysData, year: cat.holidaysData.year } : { dates: [], known: false });
+    const cat = loadRuntimeCatalog(); const now = Date.now(); const session = aSession(new Date(now), config, sessionCalendar(cat));
     out(JSON.stringify({ time: new Date(now).toISOString(), shanghai: session, holidaysKnown: cat.holidaysData?.known, tradeDatesLoaded: cat.datesSet.size, boardCatalog: cat.boardByCode.size, themeCount: config.themes.length, missingBoards: config.themes.flatMap((t) => t.boards.filter((b) => !cat.boardByCode.has(b)).map((b) => `${t.id}:${b}`)), usStocks: config.usStocks.length, asiaStocks: config.asiaStocks.length, service: await checkService() }, null, 2));
   } else if (cmd === 'replay') {
     const r = await replaySnapshots({ sinceHours: +(flag('hours', 12)) || 12, cfg: config });
     if (r.empty) out('最近无已存快照，无法回放。'); else out(r.rows.map((x) => `${x.time}  强:${x.top.join('/') || '-'}  弱:${x.risks.join('/') || '-'}`).join('\n'));
   } else if (cmd === 'check-session') {
-    const cat = loadRuntimeCatalog(); const s = aSession(new Date(), config, cat.holidaysData?.known ? cat.holidaysData : { dates: [], known: false }); out(JSON.stringify({ tradingDay: s.tradingDay, isTrading: s.isTrading, pre: s.pre, holiday: s.holiday, day: s.date, weekday: s.weekday }));
+    const cat = loadRuntimeCatalog(); const s = aSession(new Date(), config, sessionCalendar(cat)); out(JSON.stringify({ tradingDay: s.tradingDay, isTrading: s.isTrading, pre: s.pre, holiday: s.holiday, day: s.date, weekday: s.weekday, calendarKnown: s.calendarKnown, calendarSource: s.calendarSource, analysisAllowed: s.analysisAllowed, calendarNote: s.calendarNote }));
   } else {
     out(['用法：node src/cli.mjs <命令>', '  tick [--force] [--json|--quiet]  生成盘中分析并保存（默认使用60秒内快照）', '  morning [--json]  生成早间汇总', '  brief  简短摘要（读取最新结果）', '  collect  仅采集一份行情快照', '  doctor  检查日历、板块映射和服务状态', '  replay [--hours 12]  回放盘中主题分', '  check-session  输出当前A股交易状态'].join('\n'));
   }

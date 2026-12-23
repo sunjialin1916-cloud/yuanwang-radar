@@ -6,7 +6,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.mjs';
-import { runTick, runMorning, collectSnapshot, loadRuntimeCatalog } from './lib/orchestrator.mjs';
+import { runTick, runMorning, collectSnapshot, loadRuntimeCatalog, sessionCalendar } from './lib/orchestrator.mjs';
 import { buildMarketView, diffSignals } from './lib/engine.mjs';
 import { shParts, aSession, fmtAge, WEEKDAY_ZH, tickSchedule } from './lib/time.mjs';
 import { store, ensureDirs } from './lib/store.mjs';
@@ -39,7 +39,7 @@ async function publicSummary() {
     now, serverTime: shParts(new Date(now)), startedAt: state.startedAt,
     config: { port: PORT, pollSeconds: config.pollSeconds, tickAnalysisMinutes: config.tickAnalysisMinutes, timezone: config.timezone, version: config.version, thresholds: config.thresholds },
     status: { paused: state.paused, polling: state.polling, ticking: state.ticking, morningRunning: state.morningRunning, lastPollAt: state.lastPollAt || t?.at || null, lastPollOk: state.lastPollOk, lastPollError: state.lastPollError, lastTickAt: state.lastTickAt, lastMorningAt: state.lastMorningAt },
-    session: t?.session || aSession(new Date(now), config, { dates: [], known: false }),
+    session: t?.session || aSession(new Date(now), config, sessionCalendar(loadRuntimeCatalog())),
     fetchErrors: t?.fetchErrors || {},
     market: state.lastMarket ? { indices: state.lastMarket.indices, groups: state.lastMarket.groups, commodities: state.lastMarket.commodities, stocks: state.lastMarket.stocks, regime: state.lastMarket.regime, at: state.lastMarket.indices[0]?.quoteTs ?? null } : null,
     snapshotAt: t?.at || null, a50Etf: t?.a50Etf || [],
@@ -87,7 +87,7 @@ function scheduleLoop() {
   clearTimeout(loopTimer);
   const now = Date.now();
   // 全天轮询外围行情（包括周末观察不到更新的报价，休市时降低到 5 分钟；A股时段 60 秒）
-  const cat = loadRuntimeCatalog(); const session = aSession(new Date(now), config, cat.holidaysData?.known ? cat.holidaysData : { dates: [], known: false });
+  const cat = loadRuntimeCatalog(); const session = aSession(new Date(now), config, sessionCalendar(cat));
   const pollGap = state.paused ? 15000 : session.isTrading || session.pre || session.post || (session.weekday !== 'Sat' && session.weekday !== 'Sun') ? config.pollSeconds * 1000 : 300 * 1000;
   const nextPollAt = (state.lastPollAt || state.startedAt) + pollGap;
   // 每 5 分钟分析：A股交易时段，对齐到 0/5/10... 分钟；避开刚收盘边界。
@@ -102,7 +102,7 @@ function scheduleLoop() {
   loopTimer = setTimeout(async () => {
     try {
       if (!state.paused) { if (!state.lastSnapshot || Date.now() - state.lastSnapshot.at >= pollGap) await pollOnce(); }
-      const cat2 = loadRuntimeCatalog(); const s2 = aSession(new Date(), config, cat2.holidaysData?.known ? cat2.holidaysData : { dates: [], known: false });
+      const cat2 = loadRuntimeCatalog(); const s2 = aSession(new Date(), config, sessionCalendar(cat2));
       const plan = tickSchedule(Date.now(), config, s2, state.lastTickSlot);
       if (!state.paused && s2.isTrading && plan.due && Date.now() >= (state.lastTickRetryAt || 0)) {
         const r = await tickOnce();
