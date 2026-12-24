@@ -527,3 +527,22 @@ test('P0-1 outcome：事件化只保留同主题同日首次 A/B', () => {
   db.close();
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('P0-2 aSource 按映射板块实际来源标注：东财 / 同花顺 / 混合，不再一律 ths', () => {
+  const tbEm = buildThemeBoards(minimalCfg, [{ code: 'BK1', name: '存储芯片', price: 102, open: 100.5, prevClose: 100, pct: 2, mainNet: 1e8, mainNetPct: 1.2, up: 20, down: 10 }], null);
+  const r1 = scoreThemes(mv, minimalCfg, { themeBoards: tbEm });
+  assert.equal(r1.themes[0].aSource, 'eastmoney');
+  assert.equal(r1.themes[0].evidenceComplete, true);
+  const tbThs = buildThemeBoards(minimalCfg, null, { themeBoards: { storage: [{ name: '存储芯片', pct: 2, source: 'ths' }] } });
+  const r2 = scoreThemes(mv, minimalCfg, { themeBoards: tbThs });
+  assert.equal(r2.themes[0].aSource, 'ths');
+  const mixed = new Map([['storage', [
+    { name: 'A', pct: 2, source: 'eastmoney', mainNetPct: 1, up: 10, down: 2, open: 100, prevClose: 99, price: 101 },
+    { name: 'B', pct: 1, source: 'ths' },
+  ]]]);
+  const r3 = scoreThemes(mv, minimalCfg, { themeBoards: mixed });
+  assert.equal(r3.themes[0].aSource, 'mixed');
+  // 盘前无实时数据时不标来源
+  const r4 = scoreThemes(mv, minimalCfg, { aBoards: null });
+  assert.equal(r4.themes[0].aSource, null);
+});

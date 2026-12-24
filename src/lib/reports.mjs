@@ -38,11 +38,11 @@ export function renderTick(tick) {
   if (a.themes.length) {
     L.push('| 主题 | 海外驱动均涨跌 | 强度/100 | 级别 | 动作 | A股映射实时涨幅 | 开盘验证 | 依据 |');
     L.push('|---|---:|---:|:---:|---|---:|---|---|');
-    for (const t of a.themes.slice(0, 12)) L.push(`| ${t.name} | ${pct(t.driverAvg)} | ${t.strength}${t.scoreDelta != null ? ` (${t.scoreDelta > 0 ? '+' : ''}${t.scoreDelta})` : ''} | ${t.grade} | **${t.action}**${t.reactionTag ? ` [${t.reactionTag}]` : ''} | ${t.aPct != null ? `${pct(t.aPct)}${t.aSource === 'ths' ? '（同花顺指数）' : ''}` : '盘前未开盘'} | ${t.gapPct != null ? `缺口 ${pct(t.gapPct)} / 自开盘 ${pct(t.fromOpenPct)}` : '—'} | ${t.drivers.slice(0, 3).map((d) => `${d.name}${d.closePct != null && d.closePct !== d.pct ? `[收${d.closeText}→阶段${d.pctText}]` : ` ${d.pctText}`}`).join('、')} |`);
+    for (const t of a.themes.slice(0, 12)) L.push(`| ${t.name} | ${pct(t.driverAvg)} | ${t.strength}${t.scoreDelta != null ? ` (${t.scoreDelta > 0 ? '+' : ''}${t.scoreDelta})` : ''} | ${t.grade} | **${t.action}**${t.reactionTag ? ` [${t.reactionTag}]` : ''} | ${t.aPct != null ? `${pct(t.aPct)}${t.aSource === 'ths' ? '（同花顺指数）' : t.aSource === 'mixed' ? '（东财+同花顺混合）' : ''}` : '盘前未开盘'} | ${t.gapPct != null ? `缺口 ${pct(t.gapPct)} / 自开盘 ${pct(t.fromOpenPct)}` : '—'} | ${t.drivers.slice(0, 3).map((d) => `${d.name}${d.closePct != null && d.closePct !== d.pct ? `[收${d.closeText}→阶段${d.pctText}]` : ` ${d.pctText}`}`).join('、')} |`);
     L.push('');
     for (const t of a.themes.slice(0, 6)) {
       if (t.aState !== 'live' || !t.boards.length) continue;
-      L.push(`- **${t.name}** 映射：${t.boards.map((b) => `${b.name} ${pct(b.pct)}${t.aSource === 'ths' ? '（同花顺映射指数；暂无主力资金与成分广度）' : `（主力${b.mainNet != null ? fmtMoney(b.mainNet) : '—'}，领涨${b.leadName || '—'} ${pct(b.leadPct)}）`}`).join('；')}。逻辑：${t.logic}。反方：${t.counter}。`);
+      L.push(`- **${t.name}** 映射：${t.boards.map((b) => `${b.name} ${pct(b.pct)}${b.source === 'ths' ? '（同花顺映射指数；暂无主力资金与成分广度）' : `（主力${b.mainNet != null ? fmtMoney(b.mainNet) : '—'}，领涨${b.leadName || '—'} ${pct(b.leadPct)}）`}`).join('；')}。逻辑：${t.logic}。反方：${t.counter}。`);
     }
     L.push('');
   }
@@ -57,7 +57,7 @@ export function renderTick(tick) {
   L.push('## 四、当下可操作判断');
   if (state.tradingDay === false) L.push('> 今日A股休市：以下仅为外围跟踪与下一交易日预判，不构成当日操作。');
   L.push(`- **总体**：${pb.stance}；${pb.positionSuggestion.maxPos}；${pb.positionSuggestion.singleMax}。`);
-  if (pb.do.length) { L.push('- **机会（仅A级；按优先级，不在开盘即追）**：'); pb.do.forEach((t, i) => L.push(`  ${i + 1}. **${t.name}**（${t.grade}级｜${t.action}｜强度${t.strength}，${t.aSource === 'ths' ? '同花顺映射指数' : 'A股映射'}${t.aPct != null ? ' ' + pct(t.aPct) : '未开盘'}${t.fromOpenPct != null ? '，自开盘 ' + pct(t.fromOpenPct) : ''}）— 触发：${t.trigger.join('、')}。执行条件：${t.condition}。`)); } else L.push('- **机会**：当前没有达到A级确认的机会；B级仅观察、不进入操作清单，不为交易而交易。');
+  if (pb.do.length) { L.push('- **机会（仅A级；按优先级，不在开盘即追）**：'); pb.do.forEach((t, i) => L.push(`  ${i + 1}. **${t.name}**（${t.grade}级｜${t.action}｜强度${t.strength}，${t.aSource === 'ths' ? '同花顺映射指数' : t.aSource === 'mixed' ? 'A股映射（混合）' : 'A股映射'}${t.aPct != null ? ' ' + pct(t.aPct) : '未开盘'}${t.fromOpenPct != null ? '，自开盘 ' + pct(t.fromOpenPct) : ''}）— 触发：${t.trigger.join('、')}。执行条件：${t.condition}。`)); } else L.push('- **机会**：当前没有达到A级确认的机会；B级仅观察、不进入操作清单，不为交易而交易。');
   if (pb.watch?.length) { L.push('- **仅观察（B级，不进入操作清单）**：' + pb.watch.map((t) => `${t.name}（${t.action}${t.fromOpenPct != null ? '，自开盘 ' + pct(t.fromOpenPct) : ''}）`).join('；') + '。'); }
   L.push('- **回避/风险**：');
   pb.dont.slice(0, 6).forEach((t) => L.push(`  - ${t.name}：${t.action}${t.reason ? `（${t.reason}）` : ''}${t.boards?.length ? `；映射：${t.boards.join('、')}` : ''}`));
@@ -66,7 +66,7 @@ export function renderTick(tick) {
   if (pb.calendarNotes?.length) L.push(`- **月份日历提示**：${pb.calendarNotes.map((x) => x.hint).join('；')}（仅为季节性提示，不代表当日必然发生）。`);
   L.push('');
   L.push('## 五、数据质量与声明');
-  const hasThs = a.cnSentiment?.indices?.some((i) => i.source === 'ths') || a.themes?.some((t) => t.aSource === 'ths');
+  const hasThs = a.cnSentiment?.indices?.some((i) => i.source === 'ths') || a.themes?.some((t) => t.aSource === 'ths' || t.aSource === 'mixed' || (t.boards || []).some((b) => b.source === 'ths'));
   L.push(`- 采集时间 ${tick.time}；行情源：东方财富（指数/板块）、新浪（美股盘前盘后/外盘期货）、腾讯（日韩台港个股）${hasThs ? '、同花顺金融数据 API（A股指数/主题映射备用源；无主力资金与成分广度）' : ''}。行情时间以各品种字段为准；部分市场非交易时段显示最近成交/午休价，已按时间与状态标注。`);
   L.push(`- 缺失/失败：${a.dataIssues?.length ? a.dataIssues.join('；') : '无'}。`);
   if (a.dataNotes?.length) L.push(`- 数据说明：${a.dataNotes.join('；')}。`);

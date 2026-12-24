@@ -147,18 +147,22 @@ export function scoreThemes(marketView, cfg, { aBoards = null, themeBoards = nul
     let gapPct = null; let fromOpenPct = null; let reaction = 'unknown'; let reactionTag = null; let breadthRatio = null; let flowPct = null; let netTotal = null; let aOpenCount = 0;
     const thsRows = themeBoards instanceof Map ? themeBoards.get(theme.id) : themeBoards?.[theme.id];
     if (Array.isArray(thsRows) && thsRows.length) {
-      // 同花顺映射指数：只有涨跌幅，无主力资金/成分广度；逐主题回退，避免东财单次失败就完全失去 A 股验证。
+      // themeBoards 里既可能是东财板块（buildThemeBoards 已标 source:'eastmoney'），也可能是同花顺映射指数；
+      // 逐行保留各自 source，下面再按实际来源汇总 aSource（旧实现无条件写 'ths'，导致账本 a_source 全错）。
       for (const b of thsRows) boardRows.push({ code: b.code || b.thscode, name: b.name || b.code, price: b.price ?? null, open: b.open ?? null, high: b.high ?? null, low: b.low ?? null, prevClose: b.prevClose ?? null, pct: b.pct, mainNet: b.mainNet ?? null, mainNetPct: b.mainNetPct ?? null, turnover: b.turnover ?? null, up: b.up ?? null, down: b.down ?? null, leadName: b.leadName ?? null, leadPct: b.leadPct ?? null, quoteTs: b.quoteTs ?? b.boardTs ?? null, source: b.source || 'ths' });
-      aSource = 'ths';
     } else if (aBoards) {
       for (const code of theme.boards) {
         const b = boardsMap.get(code); if (!b) continue;
         boardRows.push({ code, name: b.name || code, price: b.price ?? null, open: b.open ?? null, high: b.high ?? null, low: b.low ?? null, prevClose: b.prevClose ?? null, pct: b.pct, mainNet: b.mainNet, mainNetPct: b.mainNetPct, turnover: b.turnover, up: b.up, down: b.down, leadName: b.leadName, leadPct: b.leadPct, quoteTs: b.boardTs ?? b.quoteTs ?? null, source: 'eastmoney' });
       }
-      if (boardRows.length) aSource = 'eastmoney';
     } else if (theme.boards?.length) {
       // 盘前/早报没有A股实时数据：仍保留候选板块的中文名与代码，但明确标记 pct 为空，不能当作已验证。
       for (const code of theme.boards) boardRows.push({ code, name: cfg._boardName?.(code) || code, price: null, open: null, high: null, low: null, prevClose: null, pct: null, mainNet: null, mainNetPct: null, turnover: null, up: null, down: null, leadName: null, leadPct: null });
+    }
+    // aSource 由映射板块的实际来源决定（全部东财 → eastmoney；全部同花顺 → ths；混合 → mixed）
+    if (boardRows.length) {
+      const srcs = [...new Set(boardRows.map((b) => b.source).filter(Boolean))];
+      aSource = srcs.length === 1 ? srcs[0] : srcs.length > 1 ? 'mixed' : null;
     }
     if (boardRows.length) {
       const priced = boardRows.filter((b) => b.pct != null && Number.isFinite(b.pct));
@@ -399,7 +403,7 @@ export function buildPlaybook(snapshot, marketView, themeView, cnSentiment, cfg)
   return {
     at: now, sessionState: state, stance, openingLock: locked, calendarBlocked,
     positionSuggestion: !isTrading ? { maxPos: '未生成仓位建议；等待A股交易时段实时验证', singleMax: '—' } : calendarBlocked ? { maxPos: '未生成仓位建议；交易日历未覆盖该日期，仅采集外围行情', singleMax: '—' } : locked ? { maxPos: '未生成仓位建议；09:30–09:45 只记录开盘与承接，09:45 后再评估', singleMax: '—' } : stance.startsWith('结构性进攻') ? { maxPos: '建议研究仓位上限 50%-60%（按个人风险承受能力自行下调）', singleMax: '单一主题≤20%，单只个股不做重仓' } : stance.startsWith('防守') || stance.startsWith('偏空') ? { maxPos: '建议总仓位≤30%，优先降暴露而非补仓', singleMax: '不新增弱势映射方向' } : { maxPos: '建议总仓位 30%-50%，以回踩低吸为主，不追高', singleMax: '单一主题≤15%' },
-    do: pos.length ? pos.map((t) => ({ id: t.id, name: t.name, grade: t.grade, action: t.action, strength: t.strength, aPct: t.aPct, gapPct: t.gapPct, fromOpenPct: t.fromOpenPct, reactionTag: t.reactionTag, boards: t.boards.slice(0, 3).map((b) => b.name), trigger: t.drivers.slice(0, 3).map((d) => `${d.name} ${d.pctText}`), condition: `${t.aSource === 'ths' ? '同花顺映射指数' : 'A股板块'}开盘后承接已确认（自开盘 ${pct(t.fromOpenPct)}，涨幅未过热）；只在分歧回踩不破开盘价/分时均线时考虑小仓试错，不追高，不重仓；主力资金与成分广度缺失时需另行确认` })) : [],
+    do: pos.length ? pos.map((t) => ({ id: t.id, name: t.name, grade: t.grade, action: t.action, strength: t.strength, aPct: t.aPct, gapPct: t.gapPct, fromOpenPct: t.fromOpenPct, reactionTag: t.reactionTag, boards: t.boards.slice(0, 3).map((b) => b.name), trigger: t.drivers.slice(0, 3).map((d) => `${d.name} ${d.pctText}`), condition: `${t.aSource === 'ths' ? '同花顺映射指数' : t.aSource === 'mixed' ? 'A股板块（东财+同花顺混合）' : 'A股板块'}开盘后承接已确认（自开盘 ${pct(t.fromOpenPct)}，涨幅未过热）；只在分歧回踩不破开盘价/分时均线时考虑小仓试错，不追高，不重仓；主力资金与成分广度缺失时需另行确认` })) : [],
     watch: watch.length ? watch.map((t) => ({ id: t.id, name: t.name, grade: t.grade, action: t.action, strength: t.strength, aPct: t.aPct, gapPct: t.gapPct, fromOpenPct: t.fromOpenPct, reactionTag: t.reactionTag, boards: t.boards.slice(0, 3).map((b) => b.name), trigger: t.drivers.slice(0, 3).map((d) => `${d.name} ${d.pctText}`), condition: '仅观察，不进入操作清单；等后续 5 分钟档位出现承接确认再评估' })) : [],
     dont: [
       ...neg.map((t) => ({ id: t.id, name: t.name, action: t.action, reason: t.drivers.slice(0, 2).map((d) => `${d.name} ${d.pctText}`).join('、'), boards: t.boards.slice(0, 3).map((b) => b.name) })),
