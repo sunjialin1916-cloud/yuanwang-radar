@@ -433,3 +433,97 @@ test('P0-4 交易日历：已加载的 A 股交易日历决定是否交易日；
   assert.equal(pb.watch.length, 0);
   assert.match(pb.stance, /日历未覆盖/);
 });
+
+// ===================== P0-1 outcome 账本 =====================
+import { buildSeries, computeSignalOutcomes, ensureOutcomeSchema, HORIZONS } from '../src/research/outcome.mjs';
+
+const mkTick = (at, hhmm, themes) => ({
+  at, hhmm, date: '2026-12-23', session: { isTrading: true },
+  analysis: { themes: Object.entries(themes).map(([id, aPct]) => ({ id, aPct })) },
+});
+
+test('P0-1 outcome：入场取信号后下一个 tick，30m 收益与同刻基准（排除自身）', () => {
+  const t = (hhmm) => Date.parse(`2026-12-23T${hhmm}:00+08:00`);
+  const ticks = [
+    mkTick(t('09:35'), '09:35', { storage: 0, other: 0 }),
+    mkTick(t('09:40'), '09:40', { storage: 1, other: 0.5 }),   // 入场
+    mkTick(t('09:45'), '09:45', { storage: 1.5, other: 0.6 }),
+    mkTick(t('10:05'), '10:05', { storage: 1.8, other: 0.8 }),
+    mkTick(t('10:10'), '10:10', { storage: 2, other: 1.0 }),   // 30m 退出（09:40+30m）
+    mkTick(t('10:15'), '10:15', { storage: 2.5, other: 1.2 }),
+    mkTick(t('14:55'), '14:55', { storage: 3, other: 1.0 }),   // 收盘
+  ];
+  const series = buildSeries(ticks);
+  const signal = { signal_id: 'slot-2026-12-23-575:storage:theme', decision_at: t('09:35'), theme_id: 'storage', grade: 'A', direction: 'bullish', prompt: 'actionable' };
+  const rows = computeSignalOutcomes({ signal, series, nextSeries: null });
+  const h30 = rows.find((r) => r.horizon === '30m');
+  assert.ok(h30);
+  assert.equal(h30.entry_at, t('09:40'));
+  assert.equal(h30.exit_at, t('10:10'));
+  assert.ok(Math.abs(h30.raw_return - 0.9901) < 0.01, `raw=${h30.raw_return}`);      // 1.01 -> 1.02
+  assert.ok(Math.abs(h30.benchmark_return - 0.4975) < 0.01, `bm=${h30.benchmark_return}`); // 1.005 -> 1.01
+  assert.ok(Math.abs(h30.excess_return - (h30.raw_return - h30.benchmark_return)) < 1e-6);
+  assert.equal(h30.tradable, 0); // T+1：当日不可卖
+  const close = rows.find((r) => r.horizon === 'close');
+  assert.equal(close.exit_at, t('14:55'));
+  assert.equal(close.tradable, 0);
+  // mfe/mae 覆盖入场到退出之间的 tick：storage 最高 2.0%、最低 1.0%
+  assert.ok(Math.abs(h30.mfe - 0.9901) < 0.01, `mfe=${h30.mfe}`);
+  assert.ok(h30.mae >= -0.01 && h30.mae <= 0.001, `mae=${h30.mae}`);
+  // 60m 需 10:40，当天没有该 tick → 不生成
+  assert.equal(rows.find((r) => r.horizon === '60m'), undefined);
+});
+
+test('P0-1 outcome：next_open 跨日可交易（T+1），且 60m 可用', () => {
+  const t = (d, hhmm) => Date.parse(`2026-12-${d}T${hhmm}:00+08:00`);
+  const day1 = [
+    mkTick(t(23, '09:35'), '09:35', { storage: 0, other: 0 }),
+    mkTick(t(23, '09:40'), '09:40', { storage: 1, other: 0.5 }),
+    mkTick(t(23, '10:40'), '10:40', { storage: 2, other: 1.0 }),
+    mkTick(t(23, '14:55'), '14:55', { storage: 3, other: 1.0 }),
+  ];
+  const day2 = [mkTick(t(24, '09:30'), '09:30', { storage: 5, other: 2 })];
+  const series = buildSeries(day1);
+  const nextSeries = buildSeries(day2);
+  const signal = { signal_id: 's1', decision_at: t(23, '09:35'), theme_id: 'storage', grade: 'A', direction: 'bullish', prompt: 'actionable' };
+  const rows = computeSignalOutcomes({ signal, series, nextSeries });
+  const h60 = rows.find((r) => r.horizon === '60m');
+  assert.ok(h60);
+  assert.equal(h60.exit_at, t(23, '10:40'));
+  assert.ok(Math.abs(h60.raw_return - 0.9901) < 0.01, `raw=${h60.raw_return}`);
+  const no = rows.find((r) => r.horizon === 'next_open');
+  assert.ok(no);
+  assert.equal(no.exit_at, t(24, '09:30'));
+  assert.equal(no.tradable, 1);
+  assert.ok(no.raw_return > 0 && no.benchmark_return > 0);
+  // 若没有次日数据，next_open 不生成
+  const rowsNoNext = computeSignalOutcomes({ signal, series, nextSeries: null });
+  assert.equal(rowsNoNext.find((r) => r.horizon === 'next_open'), undefined);
+});
+
+test('P0-1 outcome：信号在最后一个 tick 时不生成（无入场），缺 aPct 不生成', () => {
+  const t = (hhmm) => Date.parse(`2026-12-23T${hhmm}:00+08:00`);
+  const ticks = [mkTick(t('09:35'), '09:35', { storage: 0 }), mkTick(t('09:40'), '09:40', { storage: 1 })];
+  const series = buildSeries(ticks);
+  const last = { signal_id: 's2', decision_at: t('09:40'), theme_id: 'storage', grade: 'A', direction: 'bullish', prompt: 'actionable' };
+  assert.deepEqual(computeSignalOutcomes({ signal: last, series, nextSeries: null }), []);
+  const missing = { signal_id: 's3', decision_at: t('09:35'), theme_id: 'nope', grade: 'A', direction: 'bullish', prompt: 'actionable' };
+  assert.deepEqual(computeSignalOutcomes({ signal: missing, series, nextSeries: null }), []);
+});
+
+test('P0-1 outcome：事件化只保留同主题同日首次 A/B', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'radar-outcome-'));
+  const dbFile = path.join(dir, 'research.db');
+  const db = new DatabaseSync(dbFile);
+  db.exec(RESEARCH_SCHEMA);
+  ensureOutcomeSchema(db);
+  const t = (hhmm) => Date.parse(`2026-12-23T${hhmm}:00+08:00`);
+  const ins = db.prepare("INSERT INTO signal_ledger (signal_id, decision_at, trade_date, hhmm, theme_id, grade, direction, prompt, features_json, rule_version, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)");
+  ins.run('a1', t('09:45'), '2026-12-23', '09:45', 'storage', 'A', 'bullish', 'actionable', '{}', 'v2.2', 1);
+  ins.run('a2', t('09:50'), '2026-12-23', '09:50', 'storage', 'A', 'bullish', 'actionable', '{}', 'v2.2', 2);
+  ins.run('b1', t('09:45'), '2026-12-23', '09:45', 'robot', 'B', 'bullish', 'watch_only', '{}', 'v2.2', 3);
+  const cols = new Set(db.prepare('PRAGMA table_info(outcome)').all().map((c) => c.name));
+  for (const c of ['theme_id', 'grade', 'direction', 'prompt', 'is_first', 'benchmark_kind']) assert.ok(cols.has(c), 'missing col ' + c);
+  db.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});

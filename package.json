@@ -4,7 +4,9 @@
   "private": true,
   "type": "module",
   "description": "全日制外围市场监控与A股主题传导研究系统（本地只读研究，不接交易接口）",
-  "engines": { "node": ">=22.12.0" },
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
     "start": "node src/server.mjs",
     "tick": "node src/cli.mjs tick",
@@ -16,6 +18,8 @@
     "test": "node --test tests/unit.test.mjs",
     "verify:ths": "node scripts/verify-ths-fallback.mjs",
     "install-task": "pwsh -NoProfile -File scripts/install-task.ps1",
-    "uninstall-task": "pwsh -NoProfile -File scripts/uninstall-task.ps1"
+    "uninstall-task": "pwsh -NoProfile -File scripts/uninstall-task.ps1",
+    "outcome": "node scripts/outcome.mjs",
+    "outcome:apply": "node scripts/outcome.mjs --apply"
   }
 }

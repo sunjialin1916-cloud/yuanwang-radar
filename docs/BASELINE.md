@@ -59,7 +59,8 @@
 - 库文件：`runtime/research/research.db`
 - 备份：`runtime/research/backup/research-2026-12-23T01-20-58.db`（13.9 MB，修复前快照）
 - `signal_ledger`：3807 行 = **有效 3321**（v2.1 3294 + v2.2 27）+ **无效 486**
-- `linkage_observation` / `outcome`：仍为 0 行（C、D 阶段未开始）
+- `linkage_observation`：仍为 0 行（C 阶段未开始）
+- `outcome`：**7161 行**（2026-12-24 起由 `npm run outcome:apply` 及服务每日 09:35 自动回填；事件级 baseline 见 `docs/OUTCOME_BASELINE_2026-12-24.md`）
 
 ### 无效样本标记规则（`scripts/mark-invalid-signals.mjs`）
 

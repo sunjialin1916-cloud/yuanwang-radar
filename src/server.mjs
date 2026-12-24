@@ -10,12 +10,14 @@ import { runTick, runMorning, collectSnapshot, loadRuntimeCatalog, sessionCalend
 import { buildMarketView, diffSignals } from './lib/engine.mjs';
 import { shParts, aSession, fmtAge, WEEKDAY_ZH, tickSchedule } from './lib/time.mjs';
 import { store, ensureDirs } from './lib/store.mjs';
+import { initResearchDb } from './research/ledger.mjs';
+import { computeForDate, ensureOutcomeSchema, loadTicksByDate, writeOutcomes } from './research/outcome.mjs';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const PORT = +(process.env.MARKET_PORT || config.server.port);
 const HOST = config.server.host;
-const state = { startedAt: Date.now(), lastPollAt: null, lastPollOk: null, lastPollError: null, lastTickAt: null, lastTickSlot: null, lastTickRetryAt: 0, lastMorningAt: null, lastMorningDate: null, lastMorningScheduledDate: null, lastMorningAttemptAt: 0, polling: false, ticking: false, morningRunning: false, paused: false, clients: new Set(), logs: [], lastSnapshot: null, lastMarket: null, lastTickId: null };
+const state = { startedAt: Date.now(), lastPollAt: null, lastPollOk: null, lastPollError: null, lastTickAt: null, lastTickSlot: null, lastTickRetryAt: 0, lastMorningAt: null, lastMorningDate: null, lastMorningScheduledDate: null, lastMorningAttemptAt: 0, lastOutcomeDate: null, polling: false, ticking: false, morningRunning: false, paused: false, clients: new Set(), logs: [], lastSnapshot: null, lastMarket: null, lastTickId: null };
 const log = (msg) => { const line = `${shParts().hhmmss} ${msg}`; state.logs.push(line); if (state.logs.length > 200) state.logs.shift(); console.log(line); };
 
 try { state.lastSnapshot = (await store.lastSnapshots(1))[0] || null; } catch { /* 首次启动无历史 */ }
@@ -82,6 +84,23 @@ async function morningOnce() {
   finally { state.morningRunning = false; }
 }
 
+// outcome 回填：每个交易日 09:35 后跑一次，处理「今天之前」的最近 3 个交易日（补 next_open 需要今天首个 tick）。
+// 幂等 upsert，重启重跑无副作用。
+async function outcomeOnce(today) {
+  try {
+    const db = initResearchDb(); ensureOutcomeSchema(db);
+    try {
+      const tbd = loadTicksByDate();
+      const dates = [...tbd.keys()].sort().filter((d) => d < today).slice(-3);
+      let written = 0;
+      for (const d of dates) { const r = computeForDate({ db, date: d, ticksByDate: tbd }); if (r.rows?.length) written += writeOutcomes(db, r.rows); }
+      state.lastOutcomeDate = today;
+      if (written) log(`outcome 回填完成：${written} 行（${dates.join(',')}）`);
+      return { ok: true, written };
+    } finally { db.close(); }
+  } catch (e) { log(`outcome 回填失败 ${String(e.message || e).slice(0, 160)}`); return { ok: false, error: String(e.message || e) }; }
+}
+
 let loopTimer = null;
 function scheduleLoop() {
   clearTimeout(loopTimer);
@@ -114,6 +133,8 @@ function scheduleLoop() {
         state.lastMorningAttemptAt = Date.now();
         morningOnce().then((r) => { if (r?.ok) state.lastMorningScheduledDate = s2.date; }).catch(() => {});
       }
+      // outcome 回填：交易日 09:35 后每日一次（补 next_open 需要当天首个 tick）
+      if (s2.tradingDay && s2.minutes >= 575 && state.lastOutcomeDate !== s2.date) outcomeOnce(s2.date).catch(() => {});
     } catch (e) { log(`循环异常 ${String(e.message || e).slice(0, 160)}`); }
     scheduleLoop();
   }, wait);
