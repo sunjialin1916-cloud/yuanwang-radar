@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS linkage_observation (
 CREATE TABLE IF NOT EXISTS outcome (
   signal_id TEXT NOT NULL, horizon TEXT NOT NULL, t0 INTEGER, entry_rule TEXT, entry_at INTEGER, entry_price REAL,
   exit_at INTEGER, exit_price REAL, raw_return REAL, benchmark_return REAL, excess_return REAL, mfe REAL, mae REAL,
-  tradable INTEGER, cost_assumption TEXT, data_as_of INTEGER, rule_version TEXT, computed_at INTEGER,
+  tradable INTEGER, actual_minutes REAL, lunch_crossed INTEGER NOT NULL DEFAULT 0,
+  cost_assumption TEXT, data_as_of INTEGER, rule_version TEXT, computed_at INTEGER,
   PRIMARY KEY(signal_id, horizon)
 );
 CREATE TABLE IF NOT EXISTS research_meta (

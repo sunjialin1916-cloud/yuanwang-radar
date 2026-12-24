@@ -2,8 +2,8 @@
 
 **冻结时间**：2026-12-23 09:35（北京时间）
 **Git 基线**：`5c3286b`（V2.1 评审前）→ `3615870`（P0 修复）→ `9aa423c`（历史样本标记）
-**Node**：v22.23.4（服务由计划任务 `OTC-Market-Radar` 启动，PID 10696）
-**测试**：`npm test` 24/24 通过
+**Node**：v24.22.1（服务由计划任务 `OTC-Market-Radar` 启动，PID 随重启变化；2026-12-24 16:33 重启后为 13144）
+**测试**：`npm test` 36/36 通过
 
 ---
 
@@ -60,7 +60,7 @@
 - 备份：`runtime/research/backup/research-2026-12-23T01-20-58.db`（13.9 MB，修复前快照）
 - `signal_ledger`：3807 行 = **有效 3321**（v2.1 3294 + v2.2 27）+ **无效 486**
 - `linkage_observation`：仍为 0 行（C 阶段未开始）
-- `outcome`：**7161 行**（2026-12-24 起由 `npm run outcome:apply` 及服务每日 09:35 自动回填；事件级 baseline 见 `docs/OUTCOME_BASELINE_2026-12-24.md`）
+- `outcome`：**8189 行 / 2455 信号**（2026-12-24 16:19 按修复后口径重算；旧 7161 行已删，修复前快照 `runtime/research/research.db.bak-20261224-before-outcome-fix`，28,770,304 字节）。服务交易日 09:35 回填最近 4 个完整日、当天 15:00 收盘后结算当天。事件级 baseline 见 `docs/OUTCOME_BASELINE_2026-12-24.md`（v2 口径，旧数字作废）
 
 ### 无效样本标记规则（`scripts/mark-invalid-signals.mjs`）
 

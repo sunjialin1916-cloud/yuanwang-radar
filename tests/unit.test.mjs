@@ -435,7 +435,7 @@ test('P0-4 交易日历：已加载的 A 股交易日历决定是否交易日；
 });
 
 // ===================== P0-1 outcome 账本 =====================
-import { buildSeries, computeSignalOutcomes, ensureOutcomeSchema, HORIZONS } from '../src/research/outcome.mjs';
+import { buildSeries, computeForDate, computeSignalOutcomes, ensureOutcomeSchema, fullTradingDates, isClosedTradingDate, summarize, summarizeByRule, HORIZONS } from '../src/research/outcome.mjs';
 
 const mkTick = (at, hhmm, themes) => ({
   at, hhmm, date: '2026-12-23', session: { isTrading: true },
@@ -464,6 +464,9 @@ test('P0-1 outcome：入场取信号后下一个 tick，30m 收益与同刻基�
   assert.ok(Math.abs(h30.benchmark_return - 0.4975) < 0.01, `bm=${h30.benchmark_return}`); // 1.005 -> 1.01
   assert.ok(Math.abs(h30.excess_return - (h30.raw_return - h30.benchmark_return)) < 1e-6);
   assert.equal(h30.tradable, 0); // T+1：当日不可卖
+  assert.equal(h30.actual_minutes, 30);
+  assert.equal(h30.lunch_crossed, 0);
+  assert.equal(h30.exit_price, 102);
   const close = rows.find((r) => r.horizon === 'close');
   assert.equal(close.exit_at, t('14:55'));
   assert.equal(close.tradable, 0);
@@ -496,6 +499,13 @@ test('P0-1 outcome：next_open 跨日可交易（T+1），且 60m 可用', () =>
   assert.equal(no.exit_at, t(24, '09:30'));
   assert.equal(no.tradable, 1);
   assert.ok(no.raw_return > 0 && no.benchmark_return > 0);
+  // 回归：exit_price 必须与复合 raw_return 同基准；旧实现误用次日相对昨收的 aPct，算出约 105 而非 108.15。
+  assert.equal(no.entry_price, 101);
+  assert.equal(no.exit_price, 108.15);
+  assert.ok(Math.abs(no.exit_price / no.entry_price * 100 - 100 - no.raw_return) < 0.01);
+  assert.equal(no.mfe, 7.079);
+  assert.equal(no.mae, 0);
+  assert.equal(no.actual_minutes, 1430);
   // 若没有次日数据，next_open 不生成
   const rowsNoNext = computeSignalOutcomes({ signal, series, nextSeries: null });
   assert.equal(rowsNoNext.find((r) => r.horizon === 'next_open'), undefined);
@@ -572,4 +582,102 @@ test('P0-1 账本覆盖：同档位重写必须更新 a_source/strength 等全�
     assert.equal(row.strength, 81);
   } finally { db.close(); }
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// ===================== outcome 正确性回归（2026-12-24 审计修复） =====================
+const mkTickD = (date, hhmm, themes) => {
+  const at = Date.parse(`${date}T${hhmm}:00+08:00`);
+  return { at, hhmm, date, session: { isTrading: true }, analysis: { themes: Object.entries(themes).map(([id, aPct]) => ({ id, aPct })) } };
+};
+const mkClosed = (date, hhmm) => ({ at: Date.parse(`${date}T${hhmm}:00+08:00`), hhmm, date, session: { isTrading: false }, analysis: { themes: [] } });
+
+test('outcome 回归：跨周末/空 tick 文件时 next_open 取下一个真实交易日首个 tick', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'radar-cross-weekend-'));
+  const dbFile = path.join(dir, 'research.db');
+  const db = new DatabaseSync(dbFile); db.exec(RESEARCH_SCHEMA); ensureOutcomeSchema(db);
+  try {
+    const t = (hhmm) => Date.parse(`2026-12-18T${hhmm}:00+08:00`);
+    const ticksByDate = new Map([
+      ['2026-12-18', [mkTickD('2026-12-18', '09:30', { storage: 0, other: 0 }), mkTickD('2026-12-18', '09:35', { storage: 1, other: 0.5 }), mkTickD('2026-12-18', '14:55', { storage: 3, other: 1 })]],
+      ['2026-12-19', [mkClosed('2026-12-19', '09:00')]],
+      ['2026-12-20', [mkClosed('2026-12-20', '09:00')]],
+      ['2026-12-21', [mkTickD('2026-12-21', '09:30', { storage: 5, other: 2 })]],
+    ]);
+    db.prepare("INSERT INTO signal_ledger (signal_id, decision_at, trade_date, hhmm, theme_id, grade, direction, prompt, features_json, rule_version, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+      .run('cw1', t('09:30'), '2026-12-18', '09:30', 'storage', 'A', 'bullish', 'actionable', '{}', 'v2.2-test', 1);
+    const r = computeForDate({ db, date: '2026-12-18', ticksByDate });
+    const no = r.rows.find((x) => x.horizon === 'next_open');
+    assert.ok(no, '必须跨过周末空文件生成 next_open');
+    assert.equal(no.exit_at, Date.parse('2026-12-21T09:30:00+08:00'));
+    assert.equal(no.entry_price, 101);
+    assert.equal(no.exit_price, 100 * 1.03 * 1.05);
+    assert.ok(Math.abs(no.exit_price / no.entry_price * 100 - 100 - no.raw_return) < 0.011);
+  } finally { db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('outcome 回归：次日若只从下午才有 tick，不能冒充 next_open', () => {
+  const day1 = [mkTickD('2026-12-23', '09:30', { storage: 0 }), mkTickD('2026-12-23', '09:40', { storage: 1 }), mkTickD('2026-12-23', '14:55', { storage: 2 })];
+  const day2 = [mkTickD('2026-12-24', '13:00', { storage: 2 })]; // 旧版半日故障：缺上午
+  const series = buildSeries(day1), nextSeries = buildSeries(day2);
+  const signal = { signal_id: 's-late-open', decision_at: Date.parse('2026-12-23T09:35:00+08:00'), theme_id: 'storage', grade: 'A', direction: 'bullish', prompt: 'actionable' };
+  const rows = computeSignalOutcomes({ signal, series, nextSeries });
+  assert.equal(rows.find((r) => r.horizon === 'next_open'), undefined);
+});
+
+test('outcome 回归：午休跨档标记 lunch_crossed 与实际分钟；默认汇总剔除并单列', () => {
+  const ticks = ['11:00', '11:05', '11:10', '11:15', '11:20', '11:25', '13:00', '14:55'].map((h) => mkTickD('2026-12-23', h, { storage: h === '11:00' ? 0 : h === '13:00' ? 1 : 0.6, other: 0 }));
+  const series = buildSeries(ticks);
+  const signal = { signal_id: 'lunch1', decision_at: Date.parse('2026-12-23T10:55:00+08:00'), theme_id: 'storage', grade: 'A', direction: 'bullish', prompt: 'actionable', is_first: true, rule_version: 'v-test' };
+  const rows = computeSignalOutcomes({ signal, series, nextSeries: null });
+  const h30 = rows.find((r) => r.horizon === '30m'); const h60 = rows.find((r) => r.horizon === '60m');
+  assert.equal(h30.exit_at, Date.parse('2026-12-23T13:00:00+08:00'));
+  assert.equal(h30.actual_minutes, 120);
+  assert.equal(h30.lunch_crossed, 1);
+  assert.equal(h60.actual_minutes, 120);
+  assert.equal(h60.lunch_crossed, 1);
+  assert.equal(rows.find((r) => r.horizon === 'close').lunch_crossed, 0);
+  const summary = summarize(rows, { ruleVersion: 'v-test' });
+  assert.equal(summary.A['30m'].event, null, '跨午休 30m 不应进入默认主口径');
+  assert.equal(summary.A['30m'].cross_lunch_count, 1);
+  assert.equal(summary.A['30m'].cross_lunch.n, 1);
+  assert.equal(summary.A.close.event.n, 1);
+});
+
+test('outcome 回归：重复/额外 tick 先按 5 分钟槽位规范化，最后一条为准', () => {
+  const a = mkTickD('2026-12-23', '09:35', { storage: 1 });
+  const b = { ...mkTickD('2026-12-23', '09:35', { storage: 2 }), at: a.at + 58e3 };
+  const c = mkTickD('2026-12-23', '09:40', { storage: 3 });
+  const series = buildSeries([c, a, b]);
+  assert.equal(series.length, 2);
+  assert.equal(series[0].aPct.get('storage'), 2);
+  assert.equal(series[0].at, b.at);
+  assert.equal(series[1].aPct.get('storage'), 3);
+});
+
+test('outcome 回归：只有已收盘且48个规范槽位的交易日算完整日；默认汇总按规则版本分层，B总体只看偏多', () => {
+  const fullDay = (date) => {
+    const base = Date.parse(`${date}T00:00:00+08:00`); const arr = [];
+    for (const m of [...Array(24)].map((_, i) => 570 + i * 5).concat([...Array(24)].map((_, i) => 780 + i * 5))) arr.push({ at: base + m * 60e3, session: { isTrading: true }, analysis: { themes: [{ id: 'storage', aPct: 1 }] } });
+    return arr;
+  };
+  assert.equal(fullDay('2026-12-21').length, 48);
+  const tbd = new Map([
+    ['2026-12-17', fullDay('2026-12-17').slice(0, 3)],
+    ['2026-12-18', fullDay('2026-12-18').slice(0, 24)],
+    ['2026-12-19', []], ['2026-12-20', []],
+    ['2026-12-21', fullDay('2026-12-21')],
+  ]);
+  const at = (s) => Date.parse(s);
+  assert.deepEqual(fullTradingDates(tbd, { now: at('2026-12-22T09:00:00+08:00') }), ['2026-12-21']);
+  assert.deepEqual(fullTradingDates(tbd, { now: at('2026-12-21T14:59:00+08:00') }), [], '今天未收盘不算完整日');
+  assert.deepEqual(fullTradingDates(tbd, { now: at('2026-12-21T15:00:00+08:00') }), ['2026-12-21']);
+  assert.equal(isClosedTradingDate('2026-12-21', at('2026-12-21T14:59:00+08:00')), false);
+  const mk = (rv, direction, excess, prompt) => ({ grade: 'B', horizon: '30m', is_first: 1, lunch_crossed: 0, rule_version: rv, direction, excess_return: excess, raw_return: excess, prompt });
+  const rows = [mk('v2.1', 'bullish', 1, 'watch_only'), mk('v2.1', 'bearish', -3, 'not_prompted'), mk('v2.2', 'bullish', 2, 'watch_only'), mk('v2.2', 'bearish', 9, 'watch_only')];
+  const by = summarizeByRule(rows);
+  assert.deepEqual(Object.keys(by).sort(), ['v2.1', 'v2.2']);
+  assert.equal(by['v2.1'].B['30m'].event.n, 1);
+  assert.equal(by['v2.1'].B['30m'].event.excess_mean, 1);
+  assert.equal(by['v2.2'].B['30m'].event.excess_mean, 2, 'v2.2 的偏空行不能混入 B 主口径');
+  assert.equal(by['v2.2'].B['30m'].bearish.n, 1);
 });
