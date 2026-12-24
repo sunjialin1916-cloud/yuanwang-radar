@@ -4,7 +4,7 @@ import { config } from '../src/config.mjs';
 import { aSession, shParts, tickSchedule } from '../src/lib/time.mjs';
 import { parseSinaHf, parseSinaGb, parseTencent } from '../src/lib/providers.mjs';
 import { buildPlaybook, classifyNews, diffSignals, marketState, scoreCnSentiment, scoreThemes, summarizeOpening } from '../src/lib/engine.mjs';
-import { mergeCnIndices, buildThemeBoards, buildDataNotes } from '../src/lib/orchestrator.mjs';
+import { mergeCnIndices, buildThemeBoards, buildDataNotes, buildDataIssues } from '../src/lib/orchestrator.mjs';
 import { THS_MAIN_INDICES, THS_THEME_INDICES } from '../src/ths-map.mjs';
 import { renderTick } from '../src/lib/reports.mjs';
 import { recordTickSignals, RULE_VERSION, RESEARCH_SCHEMA } from '../src/research/ledger.mjs';
@@ -545,4 +545,31 @@ test('P0-2 aSource 按映射板块实际来源标注：东财 / 同花顺 / 混�
   // 盘前无实时数据时不标来源
   const r4 = scoreThemes(mv, minimalCfg, { aBoards: null });
   assert.equal(r4.themes[0].aSource, null);
+});
+
+test('P0-2 东财板块全部失败回退同花顺时，dataIssues 必须显式提示（证据门会降级为 B）', () => {
+  const thsTb = buildThemeBoards(minimalCfg, null, { themeBoards: { storage: [{ name: '存储芯片', pct: 2, source: 'ths' }] } });
+  const issues = buildDataIssues({ fetchErrors: {} }, { isTrading: true }, { score: 50 }, thsTb);
+  assert.ok(issues.some((s) => s.includes('东方财富板块行情未取到')), JSON.stringify(issues));
+  const emTb = buildThemeBoards(minimalCfg, [{ code: 'BK1', name: '存储芯片', pct: 2, mainNetPct: 1, up: 10, down: 2 }], null);
+  const issues2 = buildDataIssues({ fetchErrors: {} }, { isTrading: true }, { score: 50 }, emTb);
+  assert.equal(issues2.length, 0);
+});
+
+test('P0-1 账本覆盖：同档位重写必须更新 a_source/strength 等全部列（不能残留旧值）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'radar-ledger2-'));
+  const dbFile = path.join(dir, 'research.db');
+  const init = () => { const db = new DatabaseSync(dbFile); db.exec(RESEARCH_SCHEMA); return db; };
+  const theme = (over) => ({ id: 'storage', name: '存储芯片', grade: 'B', action: '观察', direction: 'bullish', strength: 70, driverAvg: 2.1, aState: 'live', aSource: 'ths', gapPct: 0.5, fromOpenPct: 1.2, reaction: 'confirm', reactionTag: '承接走强', aPct: 2, mainNetPct: null, breadthRatio: null, boards: [], drivers: [], risks: [], ...over });
+  const mk = (aSource, strength, at) => ({ at, date: '2026-12-23', hhmm: '10:45', slotKey: '2026-12-23 645', session: { isTrading: true, tradingDay: true }, analysis: { at, themes: [theme({ aSource, strength })], playbook: { do: [], watch: [] }, cnSentiment: null, alerts: [] }, alerts: [] });
+  recordTickSignals(mk('ths', 70, Date.parse('2026-12-23T10:45:01+08:00')), { init, evidenceRoot: dir });
+  recordTickSignals(mk('eastmoney', 81, Date.parse('2026-12-23T10:45:58+08:00')), { init, evidenceRoot: dir });
+  const db = init();
+  try {
+    const row = db.prepare('SELECT a_source, strength, a_pct FROM signal_ledger').get();
+    assert.equal(db.prepare('SELECT COUNT(*) c FROM signal_ledger').get().c, 1);
+    assert.equal(row.a_source, 'eastmoney');
+    assert.equal(row.strength, 81);
+  } finally { db.close(); }
+  fs.rmSync(dir, { recursive: true, force: true });
 });

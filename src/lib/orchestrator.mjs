@@ -64,10 +64,14 @@ export function buildThemeBoards(cfg, cnBoards, thsMarket) {
   return map;
 }
 
-function buildDataIssues(snapshot, session, cnSentiment, themeBoards) {
+export function buildDataIssues(snapshot, session, cnSentiment, themeBoards) {
   const issues = Object.entries(snapshot.fetchErrors || {}).map(([k, v]) => `${k}: ${v}`).slice(0, 12);
   if (session.isTrading && !cnSentiment) issues.push('A股指数实时数据未取到（东方财富、同花顺均失败或未登录）');
   if (session.isTrading && !themeBoards.size) issues.push('A股板块/映射指数实时数据未取到（东方财富、同花顺均失败），主题验证降级为纯外盘驱动');
+  // 东财板块全部失败、只剩同花顺映射指数时，证据门会把 A 级压成 B，必须在 dataIssues 显式提示（不能只写在 dataNotes）
+  if (session.isTrading && themeBoards.size && ![...themeBoards.values()].some((rows) => rows.some((b) => b.source === 'eastmoney'))) {
+    issues.push('东方财富板块行情未取到（全部回退同花顺映射指数）：缺主力资金与成分广度，A 级证据不完整，最高只能给 B');
+  }
   return issues;
 }
 
