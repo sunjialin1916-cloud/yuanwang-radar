@@ -12,6 +12,7 @@ import { shParts, aSession, fmtAge, WEEKDAY_ZH, tickSchedule } from './lib/time.
 import { store, ensureDirs } from './lib/store.mjs';
 import { initResearchDb } from './research/ledger.mjs';
 import { computeForDate, ensureOutcomeSchema, fullTradingDates, isClosedTradingDate, loadTicksByDate, writeOutcomes } from './research/outcome.mjs';
+import { computeLinkage, recordLinkage, summarizeLinkage, linkageBrief, LINKAGE_RULE_VERSION } from './research/linkage.mjs';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -102,6 +103,22 @@ async function outcomeOnce(today) {
   } catch (e) { log(`outcome 回填失败 ${String(e.message || e).slice(0, 160)}`); return { ok: false, error: String(e.message || e) }; }
 }
 
+// 联动观测：收盘后每天跑一次，算「隔夜传导 / 日内回吐 / 同日共振」三口径的 20/60 日相关性并落库。
+// 幂等 upsert；失败不记日期，下一轮重试。
+async function linkageOnce(date) {
+  if (state.linkageRunning) return { skipped: true };
+  state.linkageRunning = true;
+  try {
+    const { rows } = await computeLinkage({ cfg: config });
+    const res = recordLinkage(rows, { tradeDate: date });
+    const stable = new Set(rows.filter((r) => r.metric === 'overnight' && r.stablePass).map((r) => r.themeId));
+    state.lastLinkageDate = date; state.lastLinkageAt = Date.now();
+    log(`联动观测完成：${res.written} 行，隔夜通道稳定 ${stable.size} 个主题（${LINKAGE_RULE_VERSION}）`);
+    return { ok: true, written: res.written, stableThemes: [...stable] };
+  } catch (e) { log(`联动观测失败 ${String(e.message || e).slice(0, 160)}`); return { ok: false, error: String(e.message || e) }; }
+  finally { state.linkageRunning = false; }
+}
+
 let loopTimer = null;
 function scheduleLoop() {
   clearTimeout(loopTimer);
@@ -137,6 +154,9 @@ function scheduleLoop() {
       // outcome：交易日 09:35 后补历史；收盘 15:00 后结算本周期的当天。二者成功后才记日期，失败下轮重试。
       const outcomeDaily = s2.tradingDay && s2.minutes >= 575 && state.lastOutcomeDate !== s2.date;
       const outcomeFinal = s2.tradingDay && isClosedTradingDate(s2.date, Date.now()) && state.lastOutcomeFinalizedDate !== s2.date;
+      // 联动观测：A股收盘 15:30 之后跑当天一次。
+      const linkageDue = s2.tradingDay && isClosedTradingDate(s2.date, Date.now()) && s2.minutes >= 930 && state.lastLinkageDate !== s2.date;
+      if (!state.paused && linkageDue) linkageOnce(s2.date).catch(() => {});
       if (!state.paused && (outcomeDaily || outcomeFinal)) {
         outcomeOnce(s2.date).then((r) => {
           if (!r?.ok) return;
@@ -160,6 +180,17 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/state') return sendJson(res, 200, await publicSummary());
     if (p === '/api/tick/latest') { const t = await store.latestTick(); return sendJson(res, 200, t || null); }
     if (p === '/api/alerts') return sendJson(res, 200, await store.alerts(48));
+    if (p === '/api/linkage') {
+      try {
+        const db = initResearchDb();
+        try {
+          const out = summarizeLinkage(db, { tradeDate: u.searchParams.get('date') || undefined, themeId: u.searchParams.get('theme') || null, metric: u.searchParams.get('metric') || 'overnight' });
+          const briefs = u.searchParams.get('theme') ? [linkageBrief(db, { themeId: u.searchParams.get('theme'), tradeDate: out.tradeDate })].filter(Boolean) : out.themes.slice(0, 6).map((t) => linkageBrief(db, { themeId: t.themeId, tradeDate: out.tradeDate })).filter(Boolean);
+          return sendJson(res, 200, { ...out, briefs, ruleVersion: LINKAGE_RULE_VERSION, lastRunAt: state.lastLinkageAt || null });
+        } finally { db.close(); }
+      } catch (e) { return sendJson(res, 200, { error: String(e.message || e).slice(0, 160), themes: [] }); }
+    }
+    if (p === '/api/linkage/run' && req.method === 'POST') { const r = await linkageOnce(new Date().toISOString().slice(0, 10)); return sendJson(res, 200, r); }
     if (p === '/api/morning/latest') { const m = await store.readJson(path.join(store.dataRoot(), 'morning-latest.json')); return sendJson(res, 200, m || null); }
     if (p === '/api/reports') { const names = await store.listReports(); return sendJson(res, 200, names.filter((n) => n.endsWith('.md')).map((n) => ({ name: n }))); }
     if (p === '/api/report') { const name = u.searchParams.get('name') || ''; const text = await store.readReport(name); if (text == null) return sendJson(res, 404, { error: 'not found' }); res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8' }); return res.end(text); }

@@ -22,6 +22,21 @@ export function configHash() {
   } catch { return null; }
 }
 
+// 联动观测：A股板块 vs 海外标的。lag 表示 peer 相对 A股 的错位交易日数，
+// 主口径 lag=1（昨夜外围 → 今日A股），所以 lag 必须进唯一键，否则两个口径会互相覆盖。
+export function linkageDdl(name = 'linkage_observation') {
+  return `CREATE TABLE IF NOT EXISTS ${name} (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, trade_date TEXT NOT NULL, theme_id TEXT NOT NULL, a_code TEXT NOT NULL,
+  peer_code TEXT NOT NULL, peer_market TEXT, window_len INTEGER NOT NULL, lag INTEGER NOT NULL DEFAULT 1,
+  metric TEXT NOT NULL DEFAULT 'daily',
+  start_date TEXT, end_date TEXT,
+  n INTEGER, corr REAL, beta REAL, p_value REAL, state TEXT, pass INTEGER, pass20 INTEGER, pass60 INTEGER,
+  stable_pass INTEGER, observe_only INTEGER, fade INTEGER NOT NULL DEFAULT 0, reason TEXT, data_as_of TEXT, data_version TEXT,
+  rule_version TEXT NOT NULL, computed_at INTEGER NOT NULL,
+  UNIQUE(trade_date, theme_id, a_code, peer_code, peer_market, window_len, lag, metric, rule_version)
+);`;
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS signal_ledger (
   signal_id TEXT PRIMARY KEY, decision_at INTEGER, trade_date TEXT, hhmm TEXT, theme_id TEXT, theme_name TEXT,
@@ -33,14 +48,7 @@ CREATE TABLE IF NOT EXISTS signal_ledger (
 );
 CREATE INDEX IF NOT EXISTS idx_signal_date_theme ON signal_ledger(trade_date, theme_id);
 CREATE INDEX IF NOT EXISTS idx_signal_slot ON signal_ledger(trade_date, slot_key);
-CREATE TABLE IF NOT EXISTS linkage_observation (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, trade_date TEXT NOT NULL, theme_id TEXT NOT NULL, a_code TEXT NOT NULL,
-  peer_code TEXT NOT NULL, peer_market TEXT, window_len INTEGER NOT NULL, start_date TEXT, end_date TEXT,
-  n INTEGER, corr REAL, beta REAL, p_value REAL, state TEXT, pass INTEGER, pass20 INTEGER, pass60 INTEGER,
-  stable_pass INTEGER, observe_only INTEGER, reason TEXT, data_as_of TEXT, data_version TEXT,
-  rule_version TEXT NOT NULL, computed_at INTEGER NOT NULL,
-  UNIQUE(trade_date, theme_id, a_code, peer_code, peer_market, window_len, rule_version)
-);
+${linkageDdl()}
 CREATE TABLE IF NOT EXISTS outcome (
   signal_id TEXT NOT NULL, horizon TEXT NOT NULL, t0 INTEGER, entry_rule TEXT, entry_at INTEGER, entry_price REAL,
   exit_at INTEGER, exit_price REAL, raw_return REAL, benchmark_return REAL, excess_return REAL, mfe REAL, mae REAL,
@@ -70,12 +78,31 @@ export function migrateResearchDb(db) {
   db.exec('CREATE INDEX IF NOT EXISTS idx_signal_slot ON signal_ledger(trade_date, slot_key)');
 }
 
+// 联动表补 lag/metric 列：唯一键要包含它们，SQLite 不能改约束，只能整表重建并搬数据。
+export function migrateLinkageLag(db) {
+  const cols = db.prepare('PRAGMA table_info(linkage_observation)').all().map((c) => c.name);
+  if (!cols.length || (cols.includes('lag') && cols.includes('metric'))) return false;
+  // 只搬两边都有的列，新增列走默认值。
+  const next = db.prepare('PRAGMA table_info(linkage_observation)').all(); // 占位，重建后再取
+  const keep = cols.filter((c) => c !== 'id').join(', ');
+  db.exec('BEGIN');
+  try {
+    db.exec(linkageDdl('linkage_observation_v2'));
+    db.exec(`INSERT INTO linkage_observation_v2 (${keep}) SELECT ${keep} FROM linkage_observation`);
+    db.exec('DROP TABLE linkage_observation');
+    db.exec('ALTER TABLE linkage_observation_v2 RENAME TO linkage_observation');
+    db.exec('COMMIT');
+    return true;
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+}
+
 export function initResearchDb() {
   fs.mkdirSync(RESEARCH_ROOT, { recursive: true });
   const db = new DatabaseSync(RESEARCH_DB);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
   db.exec(SCHEMA);
   migrateResearchDb(db);
+  migrateLinkageLag(db);
   return db;
 }
 

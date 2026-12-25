@@ -7,7 +7,9 @@ import { buildPlaybook, classifyNews, diffSignals, marketState, scoreCnSentiment
 import { mergeCnIndices, buildThemeBoards, buildDataNotes, buildDataIssues } from '../src/lib/orchestrator.mjs';
 import { THS_MAIN_INDICES, THS_THEME_INDICES } from '../src/ths-map.mjs';
 import { renderTick } from '../src/lib/reports.mjs';
-import { recordTickSignals, RULE_VERSION, RESEARCH_SCHEMA } from '../src/research/ledger.mjs';
+import { recordTickSignals, RULE_VERSION, RESEARCH_SCHEMA, migrateLinkageLag } from '../src/research/ledger.mjs';
+import { pearson, corrPValue, classifyWindow, classifyTheme, recordLinkage, summarizeLinkage } from '../src/research/linkage.mjs';
+import { alignReturns, shiftPeer, toGapReturns, toIntradayReturns } from '../src/research/kline.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -680,4 +682,106 @@ test('outcome 回归：只有已收盘且48个规范槽位的交易日算完整�
   assert.equal(by['v2.1'].B['30m'].event.excess_mean, 1);
   assert.equal(by['v2.2'].B['30m'].event.excess_mean, 2, 'v2.2 的偏空行不能混入 B 主口径');
   assert.equal(by['v2.2'].B['30m'].bearish.n, 1);
+});
+
+// ── 联动稳定性（linkage）回归 ───────────────────────────────────────────────
+test('联动回归：pearson / p 值与已知样本一致', () => {
+  const a = [1, 2, 3, 4, 5, 6, 7, 8];
+  assert.ok(Math.abs(pearson(a, a.map((x) => x * 2 + 1)) - 1) < 1e-12, '完全线性应 r=1');
+  assert.ok(Math.abs(pearson(a, [8, 7, 6, 5, 4, 3, 2, 1]) - (-1)) < 1e-12, '完全反序应 r=-1');
+  assert.ok(Math.abs(pearson(a, [1, 2, 3, 4, 5, 6, 8, 7]) - 0.976190476) < 1e-6, '轻微扰动样本 r≈0.9762');
+  assert.ok(Number.isNaN(pearson(a, [1, 1, 1, 1, 1, 1, 1, 1])), '零方差无定义，返回 NaN 而非 0');
+  // r=0.5, n=20 → 双尾 p≈0.0248
+  assert.ok(Math.abs(corrPValue(0.5, 20) - 0.0248) < 0.001, `p 应为 0.0248，实际 ${corrPValue(0.5, 20)}`);
+  assert.equal(corrPValue(0, 20), 1);
+});
+
+test('联动回归：窗口判定要 n 够、|r| 够、p 够、方向对', () => {
+  const rule = { minN: 15, minAbsCorr: 0.5, maxP: 0.05 };
+  const hit = classifyWindow(0.72, 0.001, 20, rule);
+  assert.equal(hit.pass, true, '强正相关应通过');
+  assert.equal(classifyWindow(0.49, 0.001, 20, rule).pass, false, '|r| 不够不通过');
+  assert.equal(classifyWindow(0.72, 0.06, 20, rule).pass, false, 'p 不够不通过');
+  assert.equal(classifyWindow(0.72, 0.001, 10, rule).pass, false, '样本不足不通过');
+  // 方向：负向主题要求 r 为负；隔夜口径必须同向，反向不算传导
+  const neg = classifyWindow(-0.72, 0.001, 20, rule, { direction: 'negative', useSign: true });
+  assert.equal(neg.pass, true, '负向主题的负相关应通过');
+  assert.equal(classifyWindow(0.72, 0.001, 20, rule, { direction: 'negative', useSign: true }).pass, false, '负向主题的正相关不算');
+  // 日内口径不要求同向（只看 |r|）
+  assert.equal(classifyWindow(-0.72, 0.001, 20, rule, { direction: 'positive', useSign: false }).pass, true);
+});
+
+test('联动回归：主题分类区分稳定 / 单窗口 / 不足 / 反向翻转', () => {
+  const stable = classifyTheme({ pass: true, corr: 0.7, n: 20 }, { pass: true, corr: 0.6, n: 60 });
+  assert.equal(stable.state, 'stable');
+  const one = classifyTheme({ pass: true, corr: 0.7, n: 20 }, { pass: false, corr: 0.4, n: 60 });
+  assert.equal(one.state, 'observe-only');
+  const insufficient = classifyTheme({ pass: false, corr: null, n: 5, state: 'insufficient' }, { pass: false, corr: null, n: 30, state: 'insufficient' });
+  assert.equal(insufficient.state, 'insufficient');
+  // 两窗口显著同向 → 稳定（即便其中一窗口幅度不同）
+  const both = classifyTheme({ pass: true, corr: 0.7, n: 20 }, { pass: true, corr: -0.5, n: 60 }, { minAbsCorrForFlip: 0.3 });
+  assert.equal(both.state, 'stable', '只要两个窗口都同向显著即稳定；日内口径不约束方向');
+  // 未达稳定且两窗口反向（20 日 +、60 日 − 且都够大）→ 不稳定翻转
+  const flip = classifyTheme({ pass: false, corr: 0.45, n: 20 }, { pass: false, corr: -0.4, n: 60 }, { minAbsCorrForFlip: 0.3 });
+  assert.equal(flip.state, 'unstable-flip');
+  assert.equal(flip.flip, true);
+  assert.equal(classifyTheme({ pass: false, corr: 0.2, n: 20 }, { pass: false, corr: 0.3, n: 60 }).state, 'not-linked');
+});
+
+test('联动回归：隔夜跳空与日内收益是两条不同的序列', () => {
+  const bars = [
+    { date: '2026-12-18', open: 100, close: 101 },
+    { date: '2026-12-21', open: 105, close: 104 },  // 高开 +3.96%，日内 -0.95%
+    { date: '2026-12-22', open: 104, close: 107 },  // 平开，日内 +2.88%
+  ];
+  const gap = toGapReturns(bars); const intra = toIntradayReturns(bars);
+  assert.ok(Math.abs(gap.get('2026-12-21') - 3.960396) < 1e-4, `跳空应为 +3.96%，实际 ${gap.get('2026-12-21')}`);
+  assert.ok(Math.abs(intra.get('2026-12-21') - (-0.95238)) < 1e-4, `日内应为 -0.95%，实际 ${intra.get('2026-12-21')}`);
+  assert.equal(gap.has('2026-12-18'), false, '首根无前收，不产生跳空');
+});
+
+test('联动回归：时区错位用 shiftPeer 对齐，缺席日不参与配对', () => {
+  const a = new Map([['2026-12-18', -1], ['2026-12-21', 1], ['2026-12-22', 2], ['2026-12-23', 3]]);
+  const peer = new Map([['2026-12-18', 10], ['2026-12-21', 20], ['2026-12-22', 30], ['2026-12-23', 40]]);
+  const al = alignReturns(a, peer);
+  assert.deepEqual(al.dates, ['2026-12-18', '2026-12-21', '2026-12-22', '2026-12-23']);
+  const lag1 = shiftPeer(al, 1);
+  assert.deepEqual(lag1.dates.slice(0, 2), ['2026-12-21', '2026-12-22']);
+  assert.equal(lag1.a[0], 1, '滞后后 a 取 T 日');
+  assert.equal(lag1.b[0], 10, '邻前一日 peer');
+  assert.equal(lag1.a.at(-1), 3);
+  assert.equal(lag1.b.at(-1), 30, '滞后后 b 比 a 少一格（T日 peer 尚未收盘）');
+  // 缺席日：a 少一天，该日不进入配对
+  const sparse = new Map([['2026-12-18', 10], ['2026-12-21', 20], ['2026-12-23', 40]]);
+  const al2 = alignReturns(a, sparse);
+  assert.deepEqual(al2.dates, ['2026-12-18', '2026-12-21', '2026-12-23']);
+  const lag2 = shiftPeer(al2, 1);
+  assert.deepEqual(lag2.dates.slice(0, 2), ['2026-12-21', '2026-12-23']);
+  assert.deepEqual(lag2.b.slice(0, 2), [10, 20], 'b 分别取前一日 peer');
+});
+
+test('联动回归：linkage_observation 幂等写入与按日汇总', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'radar-link-'));
+  const db = new DatabaseSync(path.join(dir, 'research.db')); db.exec(RESEARCH_SCHEMA); migrateLinkageLag(db);
+  const mk = (metric, corr, pass, window = 60) => ({
+    themeId: 'ai_compute', tradeDate: '2026-12-24', aCode: 'BK0877', aMarket: 'A', peerCode: 'NVDA', peerMarket: 'NASDAQ',
+    metric, windowLen: window, lag: 1, n: window, corr, beta: 0.2, p: 0.001, state: pass ? 'pass' : 'weak-link',
+    pass, pass20: pass, pass60: pass, stablePass: pass, observeOnly: false, fade: false, reason: 'test', note: null, startDate: '2026-09-01', endDate: '2026-12-23',
+    ruleVersion: 'v2.2+linkage-v1', dataVersion: 'em-push2his-klt101-fqt1-lag1', tradeDatePeer: '2026-12-23', computedAt: 1,
+  });
+  const rows = [mk('overnight', 0.78, true, 20), mk('overnight', 0.69, true, 60), mk('intraday', -0.35, false, 20)];
+  const r1 = recordLinkage(rows, { db, tradeDate: '2026-12-24' });
+  assert.equal(r1.written, 3);
+  const r2 = recordLinkage(rows, { db, tradeDate: '2026-12-24' });
+  assert.equal(r2.written, 3, '同一天重复写入不新增行');
+  const n = db.prepare('SELECT COUNT(*) AS n FROM linkage_observation').get().n;
+  assert.equal(n, 3, '同键 upsert 后仍为 3 行');
+  const sum = summarizeLinkage(db, { tradeDate: '2026-12-24', metric: 'overnight' });
+  assert.equal(sum.themes.length, 1);
+  assert.equal(sum.themes[0].themeId, 'ai_compute');
+  assert.equal(sum.themes[0].pairs[0].stablePass, true);
+  assert.equal(sum.themes[0].pairs[0].windows['60'].corr, 0.69);
+  const intra = summarizeLinkage(db, { tradeDate: '2026-12-24', metric: 'intraday' });
+  assert.equal(intra.themes[0].pairs[0].windows['20'].corr, -0.35, '日内口径独立');
+  db.close(); fs.rmSync(dir, { recursive: true, force: true });
 });

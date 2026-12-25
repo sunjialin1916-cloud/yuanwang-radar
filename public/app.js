@@ -8,7 +8,7 @@ const num = (v, d = 2) => v == null || Number.isNaN(+v) ? '—' : (+v).toFixed(d
 const pctCls = (v) => v == null ? 'flat' : +v > 0 ? 'up' : +v < 0 ? 'down' : 'flat';
 const arrow = (v) => v == null ? '' : +v > 0 ? '▲' : +v < 0 ? '▼' : '■';
 const fmtAge = (sec) => sec == null ? '—' : sec < 60 ? `${Math.round(sec)}秒前` : sec < 3600 ? `${Math.floor(sec / 60)}分钟前` : sec < 86400 ? `${Math.floor(sec / 3600)}小时前` : `${Math.floor(sec / 86400)}天前`;
-const state = { summary: null, tick: null, subStock: 'US', tab: 'board', alerts: [], reports: [], currentReport: '', morning: null, guides: null };
+const state = { summary: null, tick: null, subStock: 'US', tab: 'board', alerts: [], reports: [], currentReport: '', morning: null, guides: null, linkMetric: 'overnight', linkage: {} };
 const GROUP_ZH = { us_futures: '美股期货（盘前情绪先行）', us: '美股常规指数（最近收盘/盘中）', jp: '日本', kr: '韩国', tw: '台湾', hk: '港股指数', eu: '欧洲', ap: '亚太其他', fx: '汇率', risk: '风险指标' };
 const GROUP_ORDER = ['us_futures', 'us', 'jp', 'kr', 'tw', 'hk', 'eu', 'ap', 'fx', 'risk'];
 
@@ -171,6 +171,45 @@ async function showReport(name) {
   $('#reportTitle').textContent = name.replace(/\.md$/, '').replace('morning-', '早间汇总 ').replace('tick-', '盘中分析 '); if (name.startsWith('morning')) state.morningMarkdown = text; $('#reportBody').innerHTML = mdToHtml(text);
 }
 
+// 联动稳定性：三口径（隔夜/日内/同日）各拉一次并缓存，切换口径只重绘不重拉。
+const LINK_METRIC_ZH = { overnight: '隔夜传导', intraday: '日内兑现', daily: '同日共振' };
+const LINK_STATE_ZH = { stable: '稳定达标', 'observe-only': '仅单窗口达标', insufficient: '样本不足', 'not-linked': '未达标', 'unstable-flip': '反向不稳定' };
+function linkBestPair(t) {
+  const ps = (t.pairs || []).filter((p) => p.stablePass);
+  const pool = ps.length ? ps : (t.pairs || []);
+  return pool.slice().sort((a, b) => Math.abs(b.windows['60']?.corr || 0) - Math.abs(a.windows['60']?.corr || 0))[0] || null;
+}
+function renderLinkage(data) {
+  const box = $('#linkTable');
+  if (!data || data.error) { box.innerHTML = '<div class="empty">联动数据不可用：' + esc(data?.error || '未知错误') + '</div>'; return; }
+  const themes = data.themes || [];
+  if (!themes.length) { box.innerHTML = '<div class="empty">暂无联动观测（收盘 15:30 后自动计算，或点「立即刷新」后查看）</div>'; $('#linkMeta').textContent = '—'; return; }
+  const nameOf = new Map((state.summary?.themes || []).map((t) => [t.id, t.name]));
+  const rows = themes.map((t) => {
+    const bp = linkBestPair(t);
+    const w20 = bp?.windows?.['20'] || {}; const w60 = bp?.windows?.['60'] || {};
+    const st = LINK_STATE_ZH[t.state || bp?.state] || (t.stablePass ? '稳定达标' : '未达标');
+    const cls = t.stablePass ? 'A' : (String(t.state || bp?.state).includes('insufficient') ? 'C' : 'B');
+    const note = bp?.note ? '（代理）' : '';
+    return '<tr><td><b>' + esc(nameOf.get(t.themeId) || t.themeId) + '</b><div class="muted small">' + esc(t.themeId) + '</div></td>' +
+      '<td>' + (t.stablePass ? '稳定 ' + esc(t.stableCount ?? '') + ' 对' : '—') + '</td>' +
+      '<td>' + (bp ? esc(bp.aCode) + '~' + esc(bp.peerCode) + note : '—') + '</td>' +
+      '<td class="' + pctCls(w20.corr) + '">' + (Number.isFinite(w20.corr) ? num(w20.corr, 3) : '—') + '<div class="muted small">n=' + (w20.n ?? '—') + (Number.isFinite(w20.p) ? ' p=' + (w20.p < 0.001 ? '<0.001' : num(w20.p, 3)) : '') + '</div></td>' +
+      '<td class="' + pctCls(w60.corr) + '">' + (Number.isFinite(w60.corr) ? num(w60.corr, 3) : '—') + '<div class="muted small">n=' + (w60.n ?? '—') + (Number.isFinite(w60.p) ? ' p=' + (w60.p < 0.001 ? '<0.001' : num(w60.p, 3)) : '') + '</div></td>' +
+      '<td><b class="g ' + cls + '">' + esc(st) + '</b></td>' +
+      '<td class="muted small">' + esc(w60.reason || w20.reason || '—') + '</td></tr>';
+  }).join('');
+  box.innerHTML = '<table class="tbl t-themes"><thead><tr><th>主题</th><th>同向显著对</th><th>代表对（按60日|r|）</th><th>20日 r</th><th>60日 r</th><th>状态</th><th>判定依据</th></tr></thead><tbody>' + rows + '</tbody></table>';
+  const stableN = themes.filter((t) => t.stablePass).length;
+  $('#linkMeta').textContent = LINK_METRIC_ZH[data.metric] + ' · 交易日 ' + (data.tradeDate || '—') + ' · 稳定 ' + stableN + '/' + themes.length + ' 个主题 · 规则 ' + (data.ruleVersion || '—') + (data.lastRunAt ? ' · 上次计算 ' + new Date(data.lastRunAt).toLocaleString() : '');
+}
+async function loadLinkage(metric, force) {
+  if (!force && state.linkage[metric]) { renderLinkage(state.linkage[metric]); return; }
+  $('#linkTable').innerHTML = '<div class="empty">计算/读取中…</div>';
+  try { const r = await fetch('/api/linkage?metric=' + encodeURIComponent(metric)); const d = await r.json(); state.linkage[metric] = d; renderLinkage(d); }
+  catch { $('#linkTable').innerHTML = '<div class="empty">联动数据拉取失败</div>'; }
+}
+
 async function boot() {
   bindUi(); setConn('warn', '连接中…');
   try {
@@ -207,11 +246,13 @@ function bindUi() {
   $('#btnPause').addEventListener('click', async () => { const paused = !(state.summary?.status?.paused); await fetch('/api/control', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paused }) }); });
   $('#btnTick').addEventListener('click', async (e) => { e.target.disabled = true; e.target.textContent = '刷新中…'; try { const r = await (await fetch('/api/tick', { method: 'POST' })).json(); if (r.ok) { const t = await (await fetch('/api/tick/latest')).json(); if (t?.analysis) { renderTick(t); loadReports(); } } else { setConn('warn', '本次刷新失败，使用最近快照'); } } finally { e.target.disabled = false; e.target.textContent = '立即刷新'; } });
   $('#btnMorning').addEventListener('click', async (e) => { e.target.disabled = true; e.target.textContent = '生成中（新闻较多，约10-30秒）…'; try { const r = await (await fetch('/api/morning', { method: 'POST' })).json(); if (r.ok) { const md = await (await fetch('/api/report?name=morning-latest.md')).text(); state.morning = { date: r.date, hhmm: r.hhmm, headline: r.headline, markdown: md }; await loadReports(); await showReport('__morning__'); switchTab('reports'); } else alert('早报生成失败：' + (r.error || '未知')); } finally { e.target.disabled = false; e.target.textContent = '生成早报'; } });
+  $('#linkMetricTabs').addEventListener('click', (e) => { const b = e.target.closest('button[data-metric]'); if (!b) return; state.linkMetric = b.dataset.metric; $('#linkMetricTabs').querySelectorAll('button').forEach((x) => x.classList.toggle('active', x === b)); loadLinkage(state.linkMetric); });
   $('#btnCopyReport').addEventListener('click', async () => { const text = state.currentReport === '__morning__' ? state.morning?.markdown : (await (await fetch('/api/report?name=' + encodeURIComponent(state.currentReport))).text()); try { await navigator.clipboard.writeText(text); $('#btnCopyReport').textContent = '已复制'; setTimeout(() => { $('#btnCopyReport').textContent = '复制 Markdown'; }, 1500); } catch { $('#btnCopyReport').textContent = '复制失败，请手动选择'; } });
   setInterval(() => { if (state.summary?.status?.lastPollAt) { const age = Math.round((Date.now() - state.summary.status.lastPollAt) / 1000); $('#updatedAt').textContent = `行情采集 ${fmtAge(age)}`; } }, 5000);
 }
 function switchTab(tab) {
   state.tab = tab; $('#tabs').querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab)); document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('show', p.id === 'panel-' + tab));
+  if (tab === 'linkage') loadLinkage(state.linkMetric);
   if (tab === 'alerts') fetch('/api/alerts').then((r) => r.json()).then(renderAlerts).catch(() => {});
   if (tab === 'reports') { loadReports(); if (!state.currentReport && state.morning) showReport('__morning__'); }
 }

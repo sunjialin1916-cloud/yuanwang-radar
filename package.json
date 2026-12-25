@@ -20,6 +20,7 @@
     "install-task": "pwsh -NoProfile -File scripts/install-task.ps1",
     "uninstall-task": "pwsh -NoProfile -File scripts/uninstall-task.ps1",
     "outcome": "node scripts/outcome.mjs",
-    "outcome:apply": "node scripts/outcome.mjs --apply"
+    "outcome:apply": "node scripts/outcome.mjs --apply",
+    "linkage": "node scripts/linkage.mjs"
   }
 }

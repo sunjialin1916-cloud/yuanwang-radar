@@ -43,6 +43,7 @@
       <button data-tab="themes">主题机会 <span class="cnt" id="cntThemes"></span></button>
       <button data-tab="playbook">操作判断 <span class="cnt" id="cntPlay"></span></button>
       <button data-tab="alerts">异动告警 <span class="cnt" id="cntAlerts"></span></button>
+      <button data-tab="linkage">联动稳定性</button>
       <button data-tab="reports">报告中心</button>
       <button data-tab="guide">调度说明</button>
     </nav>
@@ -97,6 +98,28 @@
       <div class="card">
         <h3>近年异动告警 <span class="hint">基于周边际变化（急升/急跌/方向翻转）与主题级别跳变；不等于买卖信号</span></h3>
         <div id="alertsList"><div class="empty">暂无告警</div></div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-linkage">
+      <div class="card">
+        <h3>主题联动稳定性 <span class="hint">20日 / 60日相关性；须两窗口都显著同向才算「稳定」</span></h3>
+        <div class="subtabs" id="linkMetricTabs">
+          <button data-metric="overnight" class="active">隔夜传导（决定开盘）</button>
+          <button data-metric="intraday">日内兑现（开盘后）</button>
+          <button data-metric="daily">同日共振</button>
+        </div>
+        <div id="linkTable" class="scroll-x"><div class="empty">载入中…</div></div>
+        <div class="legend" id="linkLegend"><span id="linkMeta">—</span></div>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <h3>怎么读这张表 <span class="hint">结论只在样本足够时给出</span></h3>
+        <div class="md" id="linkNotes">
+          <p><b>隔夜传导</b>：用「昨夜外盘涨跌 → 今日A股开盘缺口」算相关性。它回答的是「这个主题开盘会不会跟着外围走」，是决定开盘方向的通道，也是实操里最该看的一列。</p>
+          <p><b>日内兑现</b>：用「开盘 → 收盘」算。跨市场同时段交易不存在信息优势，这一通道若显著为负，说明高开后系统性回吐（高开兑现）。</p>
+          <p><b>同日共振</b>：直接用两地当日收益算，混了时区错位，只作背景参考，不用于判断能不能追。</p>
+          <p class="muted">含「~代理」的对说明原始标的没有可用日线（如费城半导体 SOX 无日线，用 SMH 代理）；状态为「未达标」说明样本不足或相关性不显著，不做任何推断。</p>
+        </div>
       </div>
     </section>
 
