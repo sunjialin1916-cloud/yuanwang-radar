@@ -246,7 +246,18 @@ function bindUi() {
   $('#btnPause').addEventListener('click', async () => { const paused = !(state.summary?.status?.paused); await fetch('/api/control', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paused }) }); });
   $('#btnTick').addEventListener('click', async (e) => { e.target.disabled = true; e.target.textContent = '刷新中…'; try { const r = await (await fetch('/api/tick', { method: 'POST' })).json(); if (r.ok) { const t = await (await fetch('/api/tick/latest')).json(); if (t?.analysis) { renderTick(t); loadReports(); } } else { setConn('warn', '本次刷新失败，使用最近快照'); } } finally { e.target.disabled = false; e.target.textContent = '立即刷新'; } });
   $('#btnMorning').addEventListener('click', async (e) => { e.target.disabled = true; e.target.textContent = '生成中（新闻较多，约10-30秒）…'; try { const r = await (await fetch('/api/morning', { method: 'POST' })).json(); if (r.ok) { const md = await (await fetch('/api/report?name=morning-latest.md')).text(); state.morning = { date: r.date, hhmm: r.hhmm, headline: r.headline, markdown: md }; await loadReports(); await showReport('__morning__'); switchTab('reports'); } else alert('早报生成失败：' + (r.error || '未知')); } finally { e.target.disabled = false; e.target.textContent = '生成早报'; } });
-  $('#linkMetricTabs').addEventListener('click', (e) => { const b = e.target.closest('button[data-metric]'); if (!b) return; state.linkMetric = b.dataset.metric; $('#linkMetricTabs').querySelectorAll('button').forEach((x) => x.classList.toggle('active', x === b)); loadLinkage(state.linkMetric); });
+  $('#btnLinkRun').addEventListener('click', async (e) => {
+    e.stopPropagation();
+    e.target.disabled = true; const label = e.target.textContent; e.target.textContent = '计算中…';
+    try {
+      const r = await (await fetch('/api/linkage/run', { method: 'POST' })).json();
+      if (!r?.ok) alert('联动重算失败：' + (r?.error || '未知错误'));
+      state.linkage = {};
+      await loadLinkage(state.linkMetric, true);
+    } catch (err) { alert('联动重算失败：' + (err?.message || err)); }
+    finally { e.target.disabled = false; e.target.textContent = label; }
+  });
+  $('#linkMetricTabs').addEventListener('click', (e) => { const b = e.target.closest('button[data-metric]'); if (!b) return; state.linkMetric = b.dataset.metric; $('#linkMetricTabs').querySelectorAll('button[data-metric]').forEach((x) => x.classList.toggle('active', x === b)); loadLinkage(state.linkMetric); });
   $('#btnCopyReport').addEventListener('click', async () => { const text = state.currentReport === '__morning__' ? state.morning?.markdown : (await (await fetch('/api/report?name=' + encodeURIComponent(state.currentReport))).text()); try { await navigator.clipboard.writeText(text); $('#btnCopyReport').textContent = '已复制'; setTimeout(() => { $('#btnCopyReport').textContent = '复制 Markdown'; }, 1500); } catch { $('#btnCopyReport').textContent = '复制失败，请手动选择'; } });
   setInterval(() => { if (state.summary?.status?.lastPollAt) { const age = Math.round((Date.now() - state.summary.status.lastPollAt) / 1000); $('#updatedAt').textContent = `行情采集 ${fmtAge(age)}`; } }, 5000);
 }

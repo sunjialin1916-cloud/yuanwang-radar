@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { config } from './config.mjs';
 import { runTick, runMorning, collectSnapshot, loadRuntimeCatalog, sessionCalendar } from './lib/orchestrator.mjs';
 import { buildMarketView, diffSignals } from './lib/engine.mjs';
-import { shParts, aSession, fmtAge, WEEKDAY_ZH, tickSchedule } from './lib/time.mjs';
+import { shParts, aSession, fmtAge, WEEKDAY_ZH, tickSchedule, shDate, toMin } from './lib/time.mjs';
 import { store, ensureDirs } from './lib/store.mjs';
 import { initResearchDb } from './research/ledger.mjs';
 import { computeForDate, ensureOutcomeSchema, fullTradingDates, isClosedTradingDate, loadTicksByDate, writeOutcomes } from './research/outcome.mjs';
@@ -190,7 +190,17 @@ const server = http.createServer(async (req, res) => {
         } finally { db.close(); }
       } catch (e) { return sendJson(res, 200, { error: String(e.message || e).slice(0, 160), themes: [] }); }
     }
-    if (p === '/api/linkage/run' && req.method === 'POST') { const r = await linkageOnce(new Date().toISOString().slice(0, 10)); return sendJson(res, 200, r); }
+    if (p === '/api/linkage/run' && req.method === 'POST') {
+      // 收盘前手动重算：当天日线还没收，标签仍用「最近一个已收盘交易日」，避免把未完成日写成观测日。
+      const nowSh = shParts(new Date());
+      let d = nowSh.date;
+      if (toMin(nowSh.hhmm) < 905) {
+        const db0 = initResearchDb();
+        try { d = summarizeLinkage(db0, { metric: 'overnight' }).tradeDate || d; } catch { /* 库里还没有历史就用今天 */ } finally { db0.close(); }
+      }
+      const r = await linkageOnce(d);
+      return sendJson(res, 200, { ...r, tradeDate: d });
+    }
     if (p === '/api/morning/latest') { const m = await store.readJson(path.join(store.dataRoot(), 'morning-latest.json')); return sendJson(res, 200, m || null); }
     if (p === '/api/reports') { const names = await store.listReports(); return sendJson(res, 200, names.filter((n) => n.endsWith('.md')).map((n) => ({ name: n }))); }
     if (p === '/api/report') { const name = u.searchParams.get('name') || ''; const text = await store.readReport(name); if (text == null) return sendJson(res, 404, { error: 'not found' }); res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8' }); return res.end(text); }

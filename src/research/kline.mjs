@@ -5,6 +5,7 @@
 //  2) 缓存按 secid 一个文件，带 fetchedAt；默认 6 小时内复用，避免重复请求被限流。
 //  3) 拉不到就返回 null 并带上 reason，不猜数、不用别的标的冒充。
 import fs from 'node:fs';
+import { shParts, toMin } from '../lib/time.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -131,6 +132,11 @@ export async function fetchDaily(secid, { days = 160, now = Date.now(), cacheHou
   const end = new Date(now);
   const beg = new Date(now - Math.max(days, 120) * 24 * 3600e3);
   const fmt = (d) => `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  // 盘中调用（如手动「立即重算」）时今天的日线还没收盘，close 是现价；
+  // 把它喂进相关性会把未完成的当天当成完成日，所以 15:05（A股收盘后）之前剔除当天 bar。
+  const { date: shToday, hhmm: shHhmm } = shParts(new Date(now));
+  const todayFinal = toMin(shHhmm) >= 905;
+  const trimPartial = (list) => list.filter((b) => b.date < shToday || (b.date === shToday && todayFinal));
   const url = `https://push2his.eastmoney.com/api/qt/stock/kline/get?ut=${EM_UT}&secid=${encodeURIComponent(secid)}`
     + `&klt=101&fqt=1&beg=${fmt(beg)}&end=${fmt(end)}&fields1=f1,f2,f3&fields2=f51,f52,f53`;
   // 东财偶发限流/连接重置：只对网络层错误与 5xx 重试，rc 类业务错误（无此标的）不重试。
@@ -143,9 +149,10 @@ export async function fetchDaily(secid, { days = 160, now = Date.now(), cacheHou
       const j = await r.json();
       const klines = j?.data?.klines;
     if (!Array.isArray(klines) || !klines.length) return { secid, name: j?.data?.name || null, bars: [], fetchedAt: now, reason: `no-bars:rc=${j?.rc}` };
-    const bars = klines.map((s) => { const [date, open, close] = String(s).split(','); return { date, open: Number(open), close: Number(close) }; })
+    const parsed = klines.map((s) => { const [date, open, close] = String(s).split(','); return { date, open: Number(open), close: Number(close) }; })
       .filter((b) => b.date && Number.isFinite(b.close) && b.close > 0)
       .sort((a, b) => (a.date < b.date ? -1 : 1));
+    const bars = trimPartial(parsed);
     const payload = { secid, name: j?.data?.name || null, bars, fetchedAt: now };
     if (bars.length) writeCache(secid, payload);
     return payload;
