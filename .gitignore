@@ -2,3 +2,12 @@ runtime/
 data/
 *.log
 .DS_Store
+node_modules/
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+Thumbs.db
+.idea/
+.vscode/

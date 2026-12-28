@@ -1,9 +1,14 @@
 # Hidden Windows launcher used by the logon scheduled task.
 # Keep this file ASCII-only: it is run by Windows PowerShell 5.1.
+param([int]$Port = 0)
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+
+# install-task.ps1 passes -Port so the scheduled task listens on the requested port.
+# 0 (default) keeps the previous behavior: let src/server.mjs use MARKET_PORT / config default.
+if ($Port -gt 0) { $env:MARKET_PORT = "$Port" }
 
 $runtime = Join-Path $root 'runtime'
 if (-not (Test-Path -LiteralPath $runtime)) {

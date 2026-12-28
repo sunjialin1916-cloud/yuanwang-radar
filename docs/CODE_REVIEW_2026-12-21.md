@@ -64,7 +64,7 @@ else if (strength >= 68 && aPct >= or.confirmMinDayPct && fromOpenPct >= or.conf
 1. 引入 `evidenceLevel`：`full`（东财板块，有资金与广度）/ `price_only`（仅价格）/ `none`。
 2. 规则上明确：`price_only` 最高给 B（仅观察），或在给 A 时强制 `prompt='watch_only'` 且不进 `playbook.do`。
 3. 账本写入 `evidence_level`，让后续统计能分层评估"有资金验证的 A"与"仅价格的 A"。
-4. 这一条同时对应交接文档中待你决策的第 2 项；建议直接采用"最高 B"，因为它与"研究优先、不宣称有效"的定位一致。
+4. 这一条对应 [ARCHITECTURE_PRINCIPLES.md](ARCHITECTURE_PRINCIPLES.md) 中“证据缺失不得升 A”的数据质量红线；建议直接采用"最高 B"，因为它与"研究优先、不宣称有效"的定位一致。
 
 ### P0-3 判定为"不追高"的主题仍以 A 级进入可操作清单
 
@@ -116,7 +116,7 @@ if (grade === 'A' && aBoardRowsParse(boardRows)?.chase) action = '强·不追高
 
 1. 所有 POST 强制 `Content-Type: application/json`（非简单请求，浏览器必须预检，服务端不返回 CORS 头即被拦）。
 2. 校验 `Origin` / `Referer` 为空或同源（`http://127.0.0.1:8787`）。
-3. 若将来要开放局域网访问，必须先加 token 鉴权与防火墙规则——这也是交接文档待你决策的第 5 项。
+3. 若将来要开放局域网访问，必须先加 token 鉴权与防火墙规则（见 [ARCHITECTURE_PRINCIPLES.md](ARCHITECTURE_PRINCIPLES.md) 的“安全与凭据红线”）。
 
 ### P1-2 请求体超限后 Promise 永不 settle，连接与内存泄漏
 
@@ -154,7 +154,7 @@ req.on('data', (c) => { s += c; if (s.length > 200000) req.destroy(); });
 
 ### P1-7 没有版本基线，规则改动不可回滚
 
-项目根目录无 `.git`（`.gitignore` 已写好，排除 `runtime/`、`data/`、`*.log`）。交接文档 A1 阶段要求的"初始化 git + `docs/BASELINE.md`"尚未完成。在没有基线的情况下改规则、切换数据源，无法回滚，也无法证明"改动前后是同一套规则"。
+项目根目录无 `.git`（`.gitignore` 已写好，排除 `runtime/`、`data/`、`*.log`）。[execution-checklist.md](execution-checklist.md) 的 A1 阶段要求的"初始化 git + `docs/BASELINE.md`"尚未完成。在没有基线的情况下改规则、切换数据源，无法回滚，也无法证明"改动前后是同一套规则"。
 
 ## 3. P2 — 中优先（可维护性、可追溯性）
 
@@ -233,7 +233,7 @@ for (const name of await listDir(DIRS.alerts)) { if (name < `${...}`) continue; 
 - `classifyNews` 中 `if (hits.indexOf(h) >= 0 && ...)` 的前半条件恒真。
 - `ledger.dayOf()` 用本地时区 `getFullYear()`，应统一 `Asia/Shanghai`。
 - 测试缺口：`server.mjs` 路由、`store`、`ledger`、`renderMorning`、`diffTick` 均无单测；`marketState` 只测了 US/EU/JP/KR/TW/HK，恰好漏掉出错的 AU/SG。
-- `providers.thsCliMain()` 会枚举 `~/.dsh/profiles` 并执行其中的 `main.js`，属于本地信任边界；建议固定路径或校验文件签名。
+- `providers.thsCliMain()` 会枚举用户目录下的工具 profile 并执行其中的 `main.js`，属于本地信任边界；建议固定路径或校验文件签名。
 
 ## 5. 做得好的地方（建议保持）
 
@@ -247,7 +247,7 @@ for (const name of await listDir(DIRS.alerts)) { if (name < `${...}`) continue; 
 
 ## 6. 建议执行顺序
 
-严格按 A→E 小步提交、每步带测试与留痕（沿用交接文档的治理规则）：
+严格按 A→E 小步提交、每步带测试与留痕（沿用 [execution-checklist.md](execution-checklist.md) 的阶段治理规则）：
 
 1. **先做 A1（git 基线）**——没有基线，后面所有改动都不可回滚。
 2. **P0-1 / P0-2 / P0-3**——这三条决定研究账本是否可用。修完应能回答："今天有多少条 A 级信号，其中多少有资金与广度验证。"
@@ -260,10 +260,10 @@ for (const name of await listDir(DIRS.alerts)) { if (name < `${...}`) continue; 
 
 在 P0 全部修完、且 D 阶段影子运行满 5–10 个交易日之前，不建议推进 C 阶段（个股穿透与 20/60 日联动）——现在扩样本，只会扩大被污染的账本。
 
-## 7. 需要你决策的事项
+## 7. 待确认的决策事项（评审时点）
 
 1. **P0-2 的口径**：THS-only（无资金、无广度）时，是"最高只给 B"，还是"给 A 但标低证据、不进操作清单"？我建议前者。
 2. **P0-1 的历史处理**：已写入账本的 108 行无效样本，是删除、标记 `invalid=1`，还是保留并在统计时排除？我建议标记而非删除（保留留痕）。
 3. **P0-4 的降级策略**：日历未覆盖时，是"只采集不分析"，还是"照常分析但全部标未验证"？
 4. **P1-1 的范围**：是否接受"仅本机 + 强制 JSON Content-Type + Origin 校验"这一最小方案？
-5. **是否需要真正的多专家并行工程评审**：当前会话的「A股研究团队」7 位专家均为市场研究与分析角色（宏观、盘面、个股、估值、产业、资金、风险），不具备代码审查与架构评审能力。本报告的工程部分由我完成；如需独立的架构评审、SRE 稳定性把关与代码逐行审查，建议切换到「工程保障团队」。
+5. **是否需要独立的工程评审**：本次评审对应的市场研究团队（宏观、盘面、个股、估值、产业、资金、风险）均为市场研究与分析角色，不具备代码审查与架构评审能力；本报告的工程部分由评审者完成。如需独立的架构评审、SRE 稳定性把关与代码逐行审查，建议另行安排工程评审。
